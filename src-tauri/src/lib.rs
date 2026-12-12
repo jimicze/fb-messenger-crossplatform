@@ -2727,12 +2727,34 @@ const WINDOW_OPEN_OVERRIDE_SCRIPT: &str = r#"
         return null;
     }
 
+    // Fallback used when the Tauri IPC bridge is unavailable or the
+    // `open_external` invoke is rejected (e.g. a capability/ACL regression).
+    // Navigating the top frame makes Tauri's `on_navigation` policy see the
+    // non-allowed host and open it in the system browser while blocking the
+    // in-app navigation, so the click is never silently swallowed.
+    function openExternalFallback(urlStr, reason) {
+        jlog('External open via IPC failed (' + reason + ') — falling back to navigation: ' + urlStr);
+        try { window.location.assign(urlStr); } catch(e) {
+            jlog('External navigation fallback failed: ' + e);
+        }
+    }
+
     function openExternal(urlStr) {
         jlog('External URL — routing to system browser: ' + urlStr);
         try {
-            window.__TAURI__.core.invoke('open_external', { url: urlStr });
+            var invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+            if (typeof invoke !== 'function') {
+                openExternalFallback(urlStr, 'IPC bridge missing');
+                return;
+            }
+            var pending = invoke('open_external', { url: urlStr });
+            if (pending && typeof pending.catch === 'function') {
+                pending.catch(function(e) {
+                    openExternalFallback(urlStr, 'invoke rejected: ' + e);
+                });
+            }
         } catch(e) {
-            jlog('Failed to open external URL via invoke: ' + e);
+            openExternalFallback(urlStr, 'invoke threw: ' + e);
         }
     }
 
@@ -8697,6 +8719,26 @@ mod tests {
                 "on_new_window (main + nested) must call the shared popup_shim_decision helper (call sites + test needles)"
             );
         }
+
+        #[test]
+        fn external_open_falls_back_to_navigation_when_ipc_fails() {
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("function openExternalFallback("),
+                "openExternal must have a navigation fallback for missing/rejected IPC"
+            );
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("window.location.assign(urlStr)"),
+                "the fallback must navigate the top frame so on_navigation opens the system browser"
+            );
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("typeof invoke !== 'function'"),
+                "openExternal must detect a missing Tauri IPC bridge instead of silently swallowing the click"
+            );
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("pending.catch(function(e)"),
+                "openExternal must consume a rejected open_external invoke and use the fallback"
+            );
+        }
     }
 
     mod crash_counter_reset {
@@ -9508,6 +9550,139 @@ mod tests {
                 LOGOUT_CLEAR_SCRIPT.trim_end().ends_with(")();"),
                 "logout script IIFE must end with )();"
             );
+        }
+    }
+
+    /// Tauri 2.11.1+ rejects IPC requests from remote origins unless the
+    /// invoked command is granted by a capability whose `remote.urls`
+    /// matches the page.  App commands must additionally be declared in
+    /// `build.rs`'s `AppManifest` so `allow-<command>` permissions exist.
+    ///
+    /// These tests keep the three lists in sync:
+    ///   `generate_handler!` (rust) ↔ build.rs app manifest ↔ capabilities.
+    mod app_command_acl {
+        use std::collections::BTreeSet;
+
+        const SOURCE: &str = include_str!("lib.rs");
+        const BUILD_RS: &str = include_str!("../build.rs");
+        const DEFAULT_CAPABILITY: &str = include_str!("../capabilities/default.json");
+        const REMOTE_CAPABILITY: &str = include_str!("../capabilities/remote-webview.json");
+
+        fn registered_commands() -> BTreeSet<String> {
+            let start = SOURCE
+                .find("generate_handler![")
+                .expect("invoke_handler with generate_handler! must exist");
+            let end = SOURCE[start..]
+                .find(']')
+                .map(|offset| start + offset)
+                .expect("generate_handler! list must terminate");
+            SOURCE[start..end]
+                .split("commands::")
+                .skip(1)
+                .filter_map(|chunk| {
+                    let name: String = chunk
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    (!name.is_empty()).then_some(name)
+                })
+                .collect()
+        }
+
+        fn manifest_commands() -> BTreeSet<String> {
+            let start = BUILD_RS
+                .find("let commands: &'static [&'static str] = &[")
+                .expect("build.rs must declare the app command manifest");
+            let end = BUILD_RS[start..]
+                .find("];")
+                .map(|offset| start + offset)
+                .expect("app command manifest list must terminate");
+            BUILD_RS[start..end]
+                .split('"')
+                .enumerate()
+                .filter(|(index, _)| index % 2 == 1)
+                .map(|(_, part)| part.to_owned())
+                .collect()
+        }
+
+        fn js_invoked_commands() -> BTreeSet<String> {
+            let mut commands = BTreeSet::new();
+            let needle = "core.invoke('";
+            let mut rest = SOURCE;
+            while let Some(start) = rest.find(needle) {
+                let tail = &rest[start + needle.len()..];
+                let name: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    commands.insert(name);
+                }
+                rest = tail;
+            }
+            commands
+        }
+
+        fn allow_permission(command: &str) -> String {
+            format!(
+                "\"allow-{}\"",
+                command.to_ascii_lowercase().replace('_', "-")
+            )
+        }
+
+        #[test]
+        fn every_registered_command_is_in_the_app_manifest() {
+            let registered = registered_commands();
+            let manifest = manifest_commands();
+            let missing: Vec<_> = registered.difference(&manifest).cloned().collect();
+            assert!(
+                missing.is_empty(),
+                "commands missing from build.rs AppManifest::commands: {missing:?} — \
+                 remote-origin IPC for these commands will be rejected by ACL"
+            );
+            let extra: Vec<_> = manifest.difference(&registered).cloned().collect();
+            assert!(
+                extra.is_empty(),
+                "build.rs lists commands that are not registered in invoke_handler: {extra:?}"
+            );
+        }
+
+        #[test]
+        fn every_registered_command_is_granted_locally() {
+            for command in registered_commands() {
+                assert!(
+                    DEFAULT_CAPABILITY.contains(&allow_permission(&command)),
+                    "capabilities/default.json must grant {} so local pages can invoke it",
+                    allow_permission(&command)
+                );
+            }
+        }
+
+        #[test]
+        fn every_js_invoked_command_is_granted_to_remote_pages() {
+            for command in js_invoked_commands() {
+                assert!(
+                    REMOTE_CAPABILITY.contains(&allow_permission(&command)),
+                    "capabilities/remote-webview.json must grant {} — injected scripts run on \
+                     messenger.com and Tauri 2.11.1+ rejects remote IPC without it",
+                    allow_permission(&command)
+                );
+            }
+        }
+
+        #[test]
+        fn remote_capability_matches_messenger_and_facebook() {
+            for expected in [
+                "https://www.messenger.com",
+                "https://*.messenger.com",
+                "https://www.facebook.com",
+                "https://*.facebook.com",
+            ] {
+                assert!(
+                    REMOTE_CAPABILITY.contains(expected),
+                    "remote-webview.json must keep {expected} in remote.urls"
+                );
+            }
         }
     }
 }

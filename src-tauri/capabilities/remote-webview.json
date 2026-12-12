@@ -1,0 +1,30 @@
+{
+  "$schema": "../gen/schemas/remote-schema.json",
+  "identifier": "remote-webview",
+  "description": "IPC permissions for messenger.com / facebook.com content loaded in the WebView. Tauri 2.11.1+ rejects remote-origin IPC unless the custom commands are explicitly granted here.",
+  "windows": ["main", "popup-*"],
+  "remote": {
+    "urls": [
+      "https://www.messenger.com",
+      "https://*.messenger.com",
+      "https://www.facebook.com",
+      "https://*.facebook.com"
+    ]
+  },
+  "permissions": [
+    "allow-js-log",
+    "allow-open-external",
+    "allow-open-popup",
+    "allow-pick-save-path",
+    "allow-write-file-bytes",
+    "allow-save-dom-snapshot",
+    "allow-save-snapshot",
+    "allow-send-notification",
+    "allow-update-unread-count",
+    "allow-get-window-focused",
+    "allow-clear-last-messenger-url",
+    "allow-open-devtools",
+    "notification:allow-is-permission-granted",
+    "notification:allow-request-permission"
+  ]
+}
