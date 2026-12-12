@@ -1039,7 +1039,22 @@ pub fn open_external(url: String, app: AppHandle) -> Result<(), String> {
     open_external_url(&app, &url)
 }
 
+/// Validates a URL before it reaches the OS opener.
+///
+/// The WebView can invoke `open_external` directly from remote Messenger
+/// content, so the scheme must be restricted here as well: `file:`,
+/// `ssh:`, application-registered schemes, etc. must never be handed to
+/// the system opener by page JavaScript.
+fn validate_external_url(url: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(url).map_err(|e| format!("Invalid external URL: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(parsed),
+        scheme => Err(format!("External URL scheme not allowed: {scheme}")),
+    }
+}
+
 fn open_external_url(app: &AppHandle, url: &str) -> Result<(), String> {
+    validate_external_url(url)?;
     use tauri_plugin_opener::OpenerExt;
     app.opener()
         .open_url(url, None::<&str>)
@@ -1341,6 +1356,7 @@ pub fn clear_last_messenger_url(app: AppHandle) {
 #[tauri::command]
 pub async fn pick_save_path(
     app: tauri::AppHandle,
+    approved_paths: tauri::State<'_, ApprovedSavePaths>,
     suggested_filename: String,
 ) -> Result<Option<String>, String> {
     use std::sync::mpsc;
@@ -1382,31 +1398,78 @@ pub async fn pick_save_path(
             let _ = tx.send(result);
         });
 
-    rx.recv()
-        .map_err(|e| format!("Save dialog error: {e}"))
-        .map(|opt| {
-            opt.map(|path_str| {
-                let p = std::path::PathBuf::from(&path_str);
-                if !p.exists() {
-                    return path_str;
+    let result = rx
+        .recv()
+        .map_err(|e| format!("Save dialog error: {e}"))?
+        .map(|path_str| {
+            let p = std::path::PathBuf::from(&path_str);
+            if !p.exists() {
+                return path_str;
+            }
+            // File already exists — auto-increment the name (fallback).
+            let dir = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+            let base = p.file_name().and_then(|n| n.to_str()).unwrap_or("download");
+            let (stem, ext) = base
+                .rfind('.')
+                .map(|i| (&base[..i], &base[i..]))
+                .unwrap_or((base, ""));
+            let mut n: u32 = 2;
+            loop {
+                let candidate = dir.join(format!("{stem} ({n}){ext}"));
+                if !candidate.exists() {
+                    return candidate.to_string_lossy().to_string();
                 }
-                // File already exists — auto-increment the name (fallback).
-                let dir = p.parent().unwrap_or_else(|| std::path::Path::new("."));
-                let base = p.file_name().and_then(|n| n.to_str()).unwrap_or("download");
-                let (stem, ext) = base
-                    .rfind('.')
-                    .map(|i| (&base[..i], &base[i..]))
-                    .unwrap_or((base, ""));
-                let mut n: u32 = 2;
-                loop {
-                    let candidate = dir.join(format!("{stem} ({n}){ext}"));
-                    if !candidate.exists() {
-                        return candidate.to_string_lossy().to_string();
-                    }
-                    n = n.saturating_add(1);
-                }
-            })
-        })
+                n = n.saturating_add(1);
+            }
+        });
+
+    // Remember the user-approved destination. `write_file_bytes` consumes
+    // this approval, so remote page code cannot write arbitrary paths.
+    if let Some(path) = result.as_deref() {
+        approve_save_path(&approved_paths, path);
+    }
+
+    Ok(result)
+}
+
+/// Maximum number of save-dialog approvals remembered before the oldest is
+/// dropped. A user cannot realistically have more outstanding downloads.
+const MAX_PENDING_SAVE_APPROVALS: usize = 8;
+
+/// Save-dialog approvals awaiting a single `write_file_bytes` call.
+///
+/// `write_file_bytes` is reachable from remote Messenger content, so it must
+/// not accept arbitrary paths. `pick_save_path` records the path returned by
+/// the native dialog; the first write to that exact path consumes the
+/// approval.
+#[derive(Default)]
+pub struct ApprovedSavePaths(Mutex<std::collections::VecDeque<std::path::PathBuf>>);
+
+fn approve_save_path(state: &ApprovedSavePaths, path: &str) {
+    let mut pending = state
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = std::path::PathBuf::from(path);
+    pending.retain(|approved| approved != &path);
+    pending.push_back(path);
+    while pending.len() > MAX_PENDING_SAVE_APPROVALS {
+        pending.pop_front();
+    }
+}
+
+fn take_approved_save_path(state: &ApprovedSavePaths, path: &str) -> bool {
+    let path = std::path::PathBuf::from(path);
+    let mut pending = state
+        .0
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(index) = pending.iter().position(|approved| approved == &path) {
+        pending.remove(index);
+        true
+    } else {
+        false
+    }
 }
 
 /// Writes binary data to the given filesystem path and sends a system
@@ -1414,8 +1477,21 @@ pub async fn pick_save_path(
 ///
 /// Called from JS after the user has chosen a save path and the blob data
 /// has been fetched via `fetch(blobUrl) → arrayBuffer()`.
+///
+/// The path must match an approval consumed from `pick_save_path`; otherwise
+/// remote content could overwrite arbitrary app-writable files.
 #[tauri::command]
-pub fn write_file_bytes(path: String, data: Vec<u8>, app: tauri::AppHandle) -> Result<(), String> {
+pub fn write_file_bytes(
+    path: String,
+    data: Vec<u8>,
+    app: tauri::AppHandle,
+    approved_paths: tauri::State<'_, ApprovedSavePaths>,
+) -> Result<(), String> {
+    if !take_approved_save_path(&approved_paths, &path) {
+        log::warn!("[MessengerX][Download] Rejected write to unapproved path={path}");
+        return Err("File write rejected: path was not approved by a save dialog".to_string());
+    }
+
     std::fs::write(&path, &data).map_err(|e| format!("File write failed: {e}"))?;
 
     // Extract filename for the notification.
@@ -2630,5 +2706,64 @@ mod tests {
             Some(0),
             "deferred read-all must clear the stale badge"
         );
+    }
+
+    #[test]
+    fn save_dialog_approval_is_single_use() {
+        let approved = ApprovedSavePaths::default();
+        approve_save_path(&approved, "/tmp/messenger-download.bin");
+
+        assert!(
+            take_approved_save_path(&approved, "/tmp/messenger-download.bin"),
+            "the path returned by the save dialog must be writable once"
+        );
+        assert!(
+            !take_approved_save_path(&approved, "/tmp/messenger-download.bin"),
+            "a second write to the same path must require a fresh save-dialog approval"
+        );
+    }
+
+    #[test]
+    fn save_dialog_approval_is_path_exact() {
+        let approved = ApprovedSavePaths::default();
+        approve_save_path(&approved, "/tmp/approved.bin");
+
+        assert!(
+            !take_approved_save_path(&approved, "/tmp/other.bin"),
+            "an unapproved path must never be writable"
+        );
+        assert!(
+            !take_approved_save_path(&approved, "/etc/passwd"),
+            "an approval for one path must not authorize another"
+        );
+    }
+
+    #[test]
+    fn save_dialog_approvals_are_bounded() {
+        let approved = ApprovedSavePaths::default();
+        for index in 0..(MAX_PENDING_SAVE_APPROVALS + 4) {
+            approve_save_path(&approved, &format!("/tmp/pending-{index}.bin"));
+        }
+
+        let pending = approved.0.lock().unwrap();
+        assert_eq!(
+            pending.len(),
+            MAX_PENDING_SAVE_APPROVALS,
+            "pending save approvals must not grow without bound"
+        );
+        assert!(
+            !pending.contains(&std::path::PathBuf::from("/tmp/pending-0.bin")),
+            "the oldest approval must be evicted"
+        );
+    }
+
+    #[test]
+    fn external_url_validation_allows_only_http_s() {
+        assert!(validate_external_url("https://example.com/page").is_ok());
+        assert!(validate_external_url("http://example.com/page").is_ok());
+        assert!(validate_external_url("file:///etc/passwd").is_err());
+        assert!(validate_external_url("javascript:alert(1)").is_err());
+        assert!(validate_external_url("ssh://host").is_err());
+        assert!(validate_external_url("not a url").is_err());
     }
 }

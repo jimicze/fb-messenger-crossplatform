@@ -2078,6 +2078,49 @@ fn build_offline_banner_script(banner_text: &str) -> String {
     )
 }
 
+/// Builds the injection script that renders a cached HTML snapshot for
+/// offline viewing.
+///
+/// The snapshot is Messenger HTML captured from the remote page. Rendering it
+/// with `document.write` in the local `loading.html` document would execute
+/// its `<script>` tags and inline handlers with **local-origin IPC
+/// privileges** — a remote page could persist a snapshot that later calls
+/// every command granted by `capabilities/default.json` (`clear_all_data`,
+/// `set_autostart`, …). Render it in an iframe with an empty `sandbox`
+/// attribute instead: scripts, same-origin access, forms, popups and top
+/// navigation are all blocked. A `<base>` tag keeps Messenger asset URLs
+/// resolving instead of falling back to `tauri://localhost`.
+fn build_offline_snapshot_inject(snapshot_html: &str, banner_text: &str) -> String {
+    let snapshot_json = serde_json::to_string(snapshot_html).unwrap_or_else(|_| "\"\"".to_string());
+    let banner_json = serde_json::to_string(banner_text).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function(){{
+    var snapshot = {snapshot};
+    var base = '<base href="https://www.messenger.com/">';
+    var head = /<head([^>]*)>/i.exec(snapshot);
+    if (head) {{
+        snapshot = snapshot.replace(head[0], head[0] + base);
+    }} else {{
+        snapshot = '<head>' + base + '</head>' + snapshot;
+    }}
+    var frame = document.createElement('iframe');
+    // Empty sandbox: no scripts, no same-origin access, no forms, no popups.
+    frame.setAttribute('sandbox', '');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;width:100%;height:100%;border:0;background:#fff;z-index:999998;';
+    frame.srcdoc = snapshot;
+    document.body.appendChild(frame);
+    var b=document.createElement('div');
+    b.id='__messenger_offline_banner__';
+    b.style.cssText='display:block;position:fixed;top:0;left:0;right:0;z-index:999999;background:#f0ad4e;color:#fff;text-align:center;padding:8px 16px;font-size:13px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;';
+    b.textContent={banner};
+    if(document.body)document.body.prepend(b);
+}})()"#,
+        snapshot = snapshot_json,
+        banner = banner_json,
+    )
+}
+
 /// Builds the scrollbar fix injection script with platform-specific behaviour.
 ///
 /// **Root cause (discovered after 6 failed CSS attempts):**
@@ -2729,12 +2772,19 @@ const WINDOW_OPEN_OVERRIDE_SCRIPT: &str = r#"
 
     // Fallback used when the Tauri IPC bridge is unavailable or the
     // `open_external` invoke is rejected (e.g. a capability/ACL regression).
-    // Navigating the top frame makes Tauri's `on_navigation` policy see the
-    // non-allowed host and open it in the system browser while blocking the
-    // in-app navigation, so the click is never silently swallowed.
+    // Navigating to a Facebook link-shim URL makes Tauri's `on_navigation`
+    // policy resolve the `u` target and open it in the system browser while
+    // blocking the in-app navigation. Using the shim (instead of navigating
+    // straight to the target) matters for allowlisted hosts such as
+    // google.com and localhost — a direct navigation would load those inside
+    // the WebView instead of opening the browser.
     function openExternalFallback(urlStr, reason) {
-        jlog('External open via IPC failed (' + reason + ') — falling back to navigation: ' + urlStr);
-        try { window.location.assign(urlStr); } catch(e) {
+        jlog('External open via IPC failed (' + reason + ') — falling back to link shim: ' + urlStr);
+        try {
+            window.location.assign(
+                'https://l.facebook.com/l.php?u=' + encodeURIComponent(urlStr)
+            );
+        } catch(e) {
             jlog('External navigation fallback failed: ' + e);
         }
     }
@@ -5433,6 +5483,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .manage(commands::ApprovedSavePaths::default())
         .setup(|app| {
             setup_app(app)?;
             Ok(())
@@ -7078,21 +7129,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let has_cache = if let Ok(Some(snapshot)) =
                 services::cache::load_latest_snapshot(&fallback_handle)
             {
-                let html_json = serde_json::to_string(&snapshot.html).unwrap_or_default();
-                let inject = format!(
-                    r#"(function(){{
-    document.open();
-    document.write({html});
-    document.close();
-    var b=document.createElement('div');
-    b.id='__messenger_offline_banner__';
-    b.style.cssText='display:block;position:fixed;top:0;left:0;right:0;z-index:999999;background:#f0ad4e;color:#fff;text-align:center;padding:8px 16px;font-size:13px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;';
-    b.textContent='{banner}';
-    if(document.body)document.body.prepend(b);
-}})()"#,
-                    html = html_json,
-                    banner = offline_banner_text,
-                );
+                let inject = build_offline_snapshot_inject(&snapshot.html, &offline_banner_text);
                 fallback_webview.eval(&inject).is_ok()
             } else {
                 false
@@ -8727,8 +8764,13 @@ mod tests {
                 "openExternal must have a navigation fallback for missing/rejected IPC"
             );
             assert!(
-                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("window.location.assign(urlStr)"),
-                "the fallback must navigate the top frame so on_navigation opens the system browser"
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("https://l.facebook.com/l.php?u="),
+                "the fallback must navigate through the link shim so on_navigation opens the \
+                 system browser even for allowlisted targets (google.com, localhost)"
+            );
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("encodeURIComponent(urlStr)"),
+                "the fallback must encode the target into the shim's `u` parameter"
             );
             assert!(
                 WINDOW_OPEN_OVERRIDE_SCRIPT.contains("typeof invoke !== 'function'"),
@@ -8737,6 +8779,39 @@ mod tests {
             assert!(
                 WINDOW_OPEN_OVERRIDE_SCRIPT.contains("pending.catch(function(e)"),
                 "openExternal must consume a rejected open_external invoke and use the fallback"
+            );
+        }
+    }
+
+    mod offline_snapshot_viewer {
+        use super::super::build_offline_snapshot_inject;
+
+        #[test]
+        fn renders_cached_snapshot_in_a_sandboxed_iframe() {
+            let script = build_offline_snapshot_inject(
+                "<!doctype html><html><head><title>x</title></head><body>hi</body></html>",
+                "Offline",
+            );
+            assert!(
+                script.contains("frame.setAttribute('sandbox', '')"),
+                "cached snapshots must render in a fully sandboxed iframe: they contain remote \
+                 HTML and must not execute scripts with local-origin IPC privileges"
+            );
+            assert!(
+                script.contains("frame.srcdoc = snapshot"),
+                "the snapshot must be assigned via srcdoc, not document.write"
+            );
+            assert!(
+                !script.contains("document.write"),
+                "document.write would execute snapshot scripts in the local loading page"
+            );
+            assert!(
+                script.contains("https://www.messenger.com/"),
+                "a <base> is needed so snapshot assets do not resolve against tauri://localhost"
+            );
+            assert!(
+                script.contains("Offline"),
+                "the offline banner text must still be included"
             );
         }
     }
@@ -9607,7 +9682,10 @@ mod tests {
 
         fn js_invoked_commands() -> BTreeSet<String> {
             let mut commands = BTreeSet::new();
-            let needle = "core.invoke('";
+            // Match both `core.invoke(…)` and the aliased `invoke(…)` form
+            // used by `openExternal` — otherwise a removed
+            // `allow-open-external` grant would leave this test green.
+            let needle = "invoke('";
             let mut rest = SOURCE;
             while let Some(start) = rest.find(needle) {
                 let tail = &rest[start + needle.len()..];
@@ -9660,7 +9738,12 @@ mod tests {
 
         #[test]
         fn every_js_invoked_command_is_granted_to_remote_pages() {
-            for command in js_invoked_commands() {
+            let commands = js_invoked_commands();
+            assert!(
+                commands.contains("open_external"),
+                "scanner must detect the aliased invoke('open_external') call in openExternal"
+            );
+            for command in commands {
                 assert!(
                     REMOTE_CAPABILITY.contains(&allow_permission(&command)),
                     "capabilities/remote-webview.json must grant {} — injected scripts run on \
@@ -9673,8 +9756,10 @@ mod tests {
         #[test]
         fn remote_capability_matches_messenger_and_facebook() {
             for expected in [
+                "https://messenger.com",
                 "https://www.messenger.com",
                 "https://*.messenger.com",
+                "https://facebook.com",
                 "https://www.facebook.com",
                 "https://*.facebook.com",
             ] {

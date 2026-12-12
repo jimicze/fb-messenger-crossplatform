@@ -5,8 +5,10 @@
   "windows": ["main", "popup-*"],
   "remote": {
     "urls": [
+      "https://messenger.com",
       "https://www.messenger.com",
       "https://*.messenger.com",
+      "https://facebook.com",
       "https://www.facebook.com",
       "https://*.facebook.com"
     ]
