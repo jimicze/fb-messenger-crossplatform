@@ -19,7 +19,6 @@
     "allow-open-popup",
     "allow-pick-save-path",
     "allow-write-file-bytes",
-    "allow-save-dom-snapshot",
     "allow-save-snapshot",
     "allow-send-notification",
     "allow-update-unread-count",
@@ -27,6 +26,8 @@
     "allow-clear-last-messenger-url",
     "allow-open-devtools",
     "notification:allow-is-permission-granted",
-    "notification:allow-request-permission"
+    "notification:allow-request-permission",
+    "opener:allow-open-url",
+    "opener:allow-default-urls"
   ]
 }

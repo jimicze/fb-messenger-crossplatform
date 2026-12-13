@@ -910,20 +910,12 @@ const UNREAD_OBSERVER_SCRIPT: &str = r#"
                 }
             }
             
-            // Strategy 6: Save full DOM snapshot
-            try {
-                var html = document.documentElement.outerHTML;
-                window.__TAURI__.core.invoke('save_dom_snapshot', { html: html })
-                    .then(function(path) {
-                        jlog('[Diag] Snapshot saved: ' + path);
-                    })
-                    .catch(function(e) {
-                        jlog('[Diag] Snapshot save failed: ' + e);
-                    });
-            } catch(e) {
-                jlog('[Diag] Snapshot error: ' + e.message);
-            }
-            
+            // Strategy 6 (removed): a full-page HTML snapshot used to be
+            // saved here on the first unread scan. It could contain private
+            // conversations, was written outside the `snapshots/` cache
+            // directory and survived logout/clear-data. Diagnostics now stay
+            // in the log only.
+
             jlog('[Diag] === DOM Diagnostic End ===');
             
         } catch(e) {
@@ -2968,22 +2960,17 @@ const WINDOW_OPEN_OVERRIDE_SCRIPT: &str = r#"
     // -----------------------------------------------------------------------
     async function downloadSaveAs(blobUrl, suggestedFilename) {
         try {
-            // 1. Show native "Save As" dialog (async, non-blocking).
-            var path = await window.__TAURI__.core.invoke('pick_save_path', {
-                suggestedFilename: suggestedFilename
-            });
-            if (!path) {
-                jlog('download save-as: user cancelled');
-                return;
-            }
-
-            // 2. Fetch the blob data from the in-memory Blob store.
+            // 1. Fetch the blob data first. The file extension must be
+            //    resolved BEFORE the save dialog: `write_file_bytes` enforces
+            //    exact-path approval, so appending an extension after the
+            //    dialog would make the approved path and the written path
+            //    differ and the download would be rejected.
             jlog('download save-as: fetching ' + blobUrl);
             var response = await fetch(blobUrl);
 
-            // 3. If the chosen path lacks a file extension, derive one
-            //    from the response Content-Type header (e.g. image/jpeg → .jpg).
-            if (path.indexOf('.') <= path.lastIndexOf('/')) {
+            var name = String(suggestedFilename || 'download');
+            var lastSlash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+            if (name.lastIndexOf('.') <= lastSlash) {
                 var ct = (response.headers.get('Content-Type') || '');
                 var semi = ct.indexOf(';');
                 if (semi >= 0) ct = ct.substring(0, semi);
@@ -2996,10 +2983,20 @@ const WINDOW_OPEN_OVERRIDE_SCRIPT: &str = r#"
                     'video/webm': '.webm', 'audio/mpeg': '.mp3',
                     'audio/ogg': '.ogg',
                 })[ct] || '';
-                if (ext) path += ext;
+                if (ext) name += ext;
             }
 
-            // 4. Convert the response to a byte array and write to disk.
+            // 2. Show native "Save As" dialog (async, non-blocking).
+            var path = await window.__TAURI__.core.invoke('pick_save_path', {
+                suggestedFilename: name
+            });
+            if (!path) {
+                jlog('download save-as: user cancelled');
+                return;
+            }
+
+            // 3. Convert the response to a byte array and write to the exact
+            //    approved path (no post-dialog rewriting).
             var buffer = await response.arrayBuffer();
             var data = Array.from(new Uint8Array(buffer));
 
@@ -5615,6 +5612,13 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         prune_old_logs(&log_dir, "messengerx", LOG_RETENTION_DAYS);
     }
 
+    // Remove legacy full-page DOM snapshots left in the app-data root by
+    // older builds. They can contain private conversations and are not
+    // covered by the `snapshots/` cache cleanup.
+    if let Err(e) = services::cache::clear_dom_snapshots(app.handle()) {
+        log::warn!("[MessengerX] Failed to clear legacy DOM snapshots: {e}");
+    }
+
     if let Err(e) = services::notification::initialize() {
         log::warn!("[MessengerX] Failed to initialize native notifications: {e}");
     }
@@ -7652,6 +7656,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                         if let Err(e) = services::cache::clear_snapshots(handle) {
                             log::warn!("[MessengerX] Failed to clear snapshots during logout: {e}");
                         }
+                        if let Err(e) = services::cache::clear_dom_snapshots(handle) {
+                            log::warn!(
+                                "[MessengerX] Failed to clear legacy DOM snapshots during logout: {e}"
+                            );
+                        }
                         let defaults = crate::commands::AppSettings::default();
                         let _ = services::auth::save_settings(handle, &defaults);
 
@@ -8162,6 +8171,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 "logout" => {
                     if let Err(e) = services::cache::clear_snapshots(&h) {
                         log::warn!("[MessengerX] Failed to clear snapshots during logout: {e}");
+                    }
+                    if let Err(e) = services::cache::clear_dom_snapshots(&h) {
+                        log::warn!(
+                            "[MessengerX] Failed to clear legacy DOM snapshots during logout: {e}"
+                        );
                     }
                     let defaults = commands::AppSettings::default();
                     let _ = services::auth::save_settings(&h, &defaults);
@@ -8779,6 +8793,25 @@ mod tests {
             assert!(
                 WINDOW_OPEN_OVERRIDE_SCRIPT.contains("pending.catch(function(e)"),
                 "openExternal must consume a rejected open_external invoke and use the fallback"
+            );
+        }
+
+        #[test]
+        fn download_resolves_extension_before_the_save_dialog() {
+            let fetch_pos = WINDOW_OPEN_OVERRIDE_SCRIPT
+                .find("var response = await fetch(blobUrl)")
+                .expect("download helper must fetch the blob");
+            let dialog_pos = WINDOW_OPEN_OVERRIDE_SCRIPT
+                .find("invoke('pick_save_path'")
+                .expect("download helper must open the save dialog");
+            assert!(
+                fetch_pos < dialog_pos,
+                "the MIME-derived extension must be resolved before pick_save_path so the \
+                 approved path is written unchanged"
+            );
+            assert!(
+                !WINDOW_OPEN_OVERRIDE_SCRIPT.contains("path += ext"),
+                "the path must never be rewritten after save-dialog approval"
             );
         }
     }
@@ -9481,6 +9514,11 @@ mod tests {
                 UNREAD_OBSERVER_SCRIPT.contains("[Diag] === DOM Diagnostic End ==="),
                 "DOM diagnostic must have end marker"
             );
+            assert!(
+                !UNREAD_OBSERVER_SCRIPT.contains("save_dom_snapshot"),
+                "the automatic unread scan must not persist full-page HTML: it can contain \
+                 private conversations and previously survived logout/clear-data"
+            );
         }
 
         /// Thread/body mutation batches must use the same effective count as the
@@ -9768,6 +9806,31 @@ mod tests {
                     "remote-webview.json must keep {expected} in remote.urls"
                 );
             }
+        }
+
+        #[test]
+        fn remote_capability_does_not_grant_dom_snapshot() {
+            assert!(
+                !REMOTE_CAPABILITY.contains("\"allow-save-dom-snapshot\""),
+                "remote pages must not be able to persist full-page HTML, which can contain \
+                 private conversations"
+            );
+        }
+
+        #[test]
+        fn remote_capability_grants_scoped_opener_but_not_default() {
+            assert!(
+                REMOTE_CAPABILITY.contains("\"opener:allow-open-url\""),
+                "the opener plugin's _blank/ctrl-click handler needs allow-open-url remotely"
+            );
+            assert!(
+                REMOTE_CAPABILITY.contains("\"opener:allow-default-urls\""),
+                "the opener URL scope must allow http(s)/mailto/tel"
+            );
+            assert!(
+                !REMOTE_CAPABILITY.contains("\"opener:default\""),
+                "opener:default also grants reveal-item-in-dir; use the scoped grants instead"
+            );
         }
     }
 }

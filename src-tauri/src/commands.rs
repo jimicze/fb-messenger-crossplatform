@@ -1030,6 +1030,7 @@ pub fn load_snapshot(app: AppHandle) -> Result<Option<SnapshotData>, String> {
 #[tauri::command]
 pub fn clear_all_data(app: AppHandle) -> Result<(), String> {
     crate::services::cache::clear_snapshots(&app)?;
+    crate::services::cache::clear_dom_snapshots(&app)?;
     crate::services::auth::save_settings(&app, &AppSettings::default())
 }
 
@@ -1450,9 +1451,9 @@ fn approve_save_path(state: &ApprovedSavePaths, path: &str) {
         .0
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let path = std::path::PathBuf::from(path);
-    pending.retain(|approved| approved != &path);
-    pending.push_back(path);
+    // Keep duplicate approvals: two concurrent dialogs may choose the same
+    // (still nonexistent) path, and both downloads must be writable once.
+    pending.push_back(std::path::PathBuf::from(path));
     while pending.len() > MAX_PENDING_SAVE_APPROVALS {
         pending.pop_front();
     }
@@ -2735,6 +2736,22 @@ mod tests {
         assert!(
             !take_approved_save_path(&approved, "/etc/passwd"),
             "an approval for one path must not authorize another"
+        );
+    }
+
+    #[test]
+    fn duplicate_save_dialog_approvals_allow_both_writes() {
+        let approved = ApprovedSavePaths::default();
+        // Two dialogs can return the same path while the file does not yet
+        // exist; both downloads must be writable once.
+        approve_save_path(&approved, "/tmp/same-name.bin");
+        approve_save_path(&approved, "/tmp/same-name.bin");
+
+        assert!(take_approved_save_path(&approved, "/tmp/same-name.bin"));
+        assert!(take_approved_save_path(&approved, "/tmp/same-name.bin"));
+        assert!(
+            !take_approved_save_path(&approved, "/tmp/same-name.bin"),
+            "only the approved number of writes may be allowed"
         );
     }
 
