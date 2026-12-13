@@ -5,7 +5,7 @@
 use crate::commands::SnapshotData;
 use chrono::Utc;
 use std::cmp::Reverse;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager};
 
 /// Maximum number of snapshots to retain on disk.
@@ -102,6 +102,45 @@ pub fn clear_snapshots(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns true for the legacy automatic DOM snapshot files
+/// (`dom_snapshot_*.html`) written to the app-data root.
+fn is_dom_snapshot_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.starts_with("dom_snapshot_") && name.ends_with(".html"))
+        .unwrap_or(false)
+}
+
+/// Delete legacy `dom_snapshot_*.html` files from the app-data root.
+///
+/// Older builds saved a full-page HTML dump on the first unread scan. Those
+/// files can contain private conversations and are not inside `snapshots/`,
+/// so `clear_snapshots` never removed them on logout/clear-data.
+///
+/// # Errors
+/// Returns an error if the app-data directory exists but cannot be read.
+pub fn clear_dom_snapshots(app: &AppHandle) -> Result<(), String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data dir: {e}"))?;
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Failed to read app data dir: {e}")),
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_dom_snapshot_file(&path) {
+            if let Err(e) = std::fs::remove_file(&path) {
+                log::warn!("[MessengerX] Failed to delete {}: {e}", path.display());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Prune snapshot files so that only the newest `MAX_SNAPSHOTS` are kept.
 ///
 /// # Errors
@@ -132,4 +171,28 @@ pub fn rotate_snapshots(app: &AppHandle) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_dom_snapshot_file;
+    use std::path::Path;
+
+    #[test]
+    fn detects_legacy_dom_snapshot_files() {
+        assert!(is_dom_snapshot_file(Path::new(
+            "/tmp/dom_snapshot_20260914_090517.html"
+        )));
+    }
+
+    #[test]
+    fn ignores_cache_snapshots_and_unrelated_files() {
+        assert!(!is_dom_snapshot_file(Path::new(
+            "/tmp/snapshots/snapshot_1789282758.json"
+        )));
+        assert!(!is_dom_snapshot_file(Path::new(
+            "/tmp/dom_snapshot_notes.txt"
+        )));
+        assert!(!is_dom_snapshot_file(Path::new("/tmp/settings.json")));
+    }
 }
