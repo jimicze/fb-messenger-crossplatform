@@ -12,10 +12,12 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use url::{Host, Url};
 
+const MAX_URL_LEN: usize = 4096;
 const MAX_HTML_BYTES: usize = 512 * 1024;
 const MAX_JSON_BYTES: usize = 128 * 1024;
 const MAX_IMAGE_BYTES: usize = 1024 * 1024;
 const MAX_REDIRECTS: usize = 4;
+const MAX_CONCURRENT_FETCHES: usize = 4;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 300;
 const MAX_SITE_NAME_CHARS: usize = 80;
@@ -25,11 +27,17 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkPreview {
+    /// Original validated request URL.
     pub url: String,
+    /// Preview title from oEmbed/Open Graph or an HTML title tag.
     pub title: String,
+    /// Short description or oEmbed author.
     pub description: Option<String>,
+    /// Site name or hostname fallback.
     pub site_name: Option<String>,
+    /// Inline `data:` URL for the preview image, if a valid image was fetched.
     pub image_data_url: Option<String>,
+    /// Metadata source: `opengraph`, `fallback`, or a provider oEmbed tag.
     pub provider: String,
 }
 
@@ -115,6 +123,21 @@ impl ContentKind {
 
 /// Fetch oEmbed or Open Graph metadata for a URL.
 pub async fn fetch_link_preview(raw_url: &str) -> Result<LinkPreview, String> {
+    let _permit = fetch_semaphore()
+        .acquire()
+        .await
+        .map_err(|_| "concurrency limit closed".to_string())?;
+    tokio::time::timeout(Duration::from_secs(10), fetch_link_preview_inner(raw_url))
+        .await
+        .map_err(|_| "timeout".to_string())?
+}
+
+fn fetch_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES))
+}
+
+async fn fetch_link_preview_inner(raw_url: &str) -> Result<LinkPreview, String> {
     let url = validate_public_url(raw_url)?;
     if let Some(preview) = fetch_oembed(&url).await {
         return Ok(preview);
@@ -137,6 +160,12 @@ async fn fetch_oembed(url: &Url) -> Option<LinkPreview> {
         },
         None => None,
     };
+    let provider_name = format!("{}_oembed", provider.name());
+    log::debug!(
+        "[LinkPreview] provider={} host={}",
+        provider_name,
+        url.host_str().unwrap_or("")
+    );
     Some(LinkPreview {
         url: url.to_string(),
         title: meta.title,
@@ -145,7 +174,7 @@ async fn fetch_oembed(url: &Url) -> Option<LinkPreview> {
             .provider_name
             .or_else(|| Some(provider.display_name().to_string())),
         image_data_url,
-        provider: format!("{}_oembed", provider.name()),
+        provider: provider_name,
     })
 }
 
@@ -154,13 +183,25 @@ async fn fetch_opengraph(url: &Url) -> Result<LinkPreview, String> {
         get_limited(url.clone(), MAX_HTML_BYTES, ContentKind::Html).await?;
     let html = String::from_utf8_lossy(&bytes);
     let meta = parse_html_meta(&html);
-    let host = url.host_str().unwrap_or("");
-    let fallback_title = host.trim_start_matches("www.").to_string();
+    let has_metadata = meta.title.is_some()
+        || meta.description.is_some()
+        || meta.site_name.is_some()
+        || meta.image.is_some();
+    let fallback_host = final_url
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_string();
+    let fallback_site = if fallback_host.is_empty() {
+        None
+    } else {
+        Some(fallback_host.clone())
+    };
     let title = meta
         .title
         .filter(|s| !s.is_empty())
         .or_else(|| meta.site_name.clone().filter(|s| !s.is_empty()))
-        .unwrap_or(fallback_title);
+        .unwrap_or(fallback_host);
     let image_data_url = match meta.image.as_deref() {
         Some(raw) => match final_url.join(raw) {
             Ok(image_url) => fetch_image_data_url(image_url).await,
@@ -168,16 +209,23 @@ async fn fetch_opengraph(url: &Url) -> Result<LinkPreview, String> {
         },
         None => None,
     };
+    let provider = if has_metadata {
+        "opengraph"
+    } else {
+        "fallback"
+    };
+    log::debug!(
+        "[LinkPreview] provider={} host={}",
+        provider,
+        final_url.host_str().unwrap_or("")
+    );
     Ok(LinkPreview {
         url: url.to_string(),
         title,
         description: meta.description,
-        site_name: meta.site_name.or_else(|| {
-            url.host_str()
-                .map(|h| h.trim_start_matches("www.").to_string())
-        }),
+        site_name: meta.site_name.or(fallback_site),
         image_data_url,
-        provider: "opengraph".to_string(),
+        provider: provider.to_string(),
     })
 }
 
@@ -266,6 +314,9 @@ pub(crate) fn validate_public_url(raw: &str) -> Result<Url, String> {
     if trimmed.is_empty() {
         return Err("empty url".to_string());
     }
+    if trimmed.chars().count() > MAX_URL_LEN {
+        return Err("url too long".to_string());
+    }
     let parsed = Url::parse(trimmed).map_err(|_| "invalid url".to_string())?;
     match parsed.scheme() {
         "http" | "https" => {}
@@ -330,9 +381,6 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
     if o[0] == 100 && (o[1] & 0xc0) == 64 {
         return false;
     }
-    if o[0] == 169 && o[1] == 254 {
-        return false;
-    }
     if o[0] == 192 && o[1] == 0 && o[2] == 0 {
         return false;
     }
@@ -347,18 +395,26 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         return is_public_ipv4(mapped);
     }
     let seg = ip.segments();
-    if ip.is_loopback()
-        || ip.is_unspecified()
-        || ip.is_multicast()
-        || ip.is_unique_local()
-        || ip.is_unicast_link_local()
-    {
+    // Only global unicast (2000::/3) is allowed; this excludes NAT64,
+    // loopback, unique-local, link-local, site-local, and multicast ranges.
+    if (seg[0] & 0xe000) != 0x2000 {
         return false;
     }
-    if seg[0] == 0 {
-        return false;
+    if seg[0] == 0x2001 {
+        // 2001::/32 (Teredo), 2001:db8::/32 (documentation),
+        // 2001:2::/48 (benchmarking), 2001:10::/28 and 2001:20::/28 (ORCHID).
+        if seg[1] == 0x0000 || seg[1] == 0x0db8 {
+            return false;
+        }
+        if seg[1] == 0x0002 && seg[2] == 0x0000 {
+            return false;
+        }
+        if (seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020 {
+            return false;
+        }
     }
-    if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+    if seg[0] == 0x2002 {
+        // 2002::/16 (6to4)
         return false;
     }
     true
@@ -386,20 +442,46 @@ impl reqwest::dns::Resolve for PublicDnsResolver {
     }
 }
 
-fn client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            .timeout(Duration::from_secs(6))
-            .connect_timeout(Duration::from_secs(3))
-            .user_agent(UA)
-            .dns_resolver(PublicDnsResolver)
-            .build()
-            .expect("link preview HTTP client")
-    })
+fn client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
+                log::debug!("[LinkPreview] rustls provider install failed: {err:?}");
+            }
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .referer(false)
+                .timeout(Duration::from_secs(6))
+                .connect_timeout(Duration::from_secs(3))
+                .user_agent(UA)
+                .dns_resolver(PublicDnsResolver)
+                // reqwest still honors HTTP_PROXY/HTTPS_PROXY/ALL_PROXY with
+                // default-features off; a proxy would resolve targets itself
+                // and bypass PublicDnsResolver's private-IP filtering.
+                .no_proxy()
+                .build()
+                .map_err(|err| {
+                    log::debug!("[LinkPreview] client build failed: {err}");
+                    "http client unavailable".to_string()
+                })
+        })
+        .as_ref()
+        .map_err(|err| err.clone())
+}
+
+fn resolve_redirect(current: &Url, location: &str) -> Result<Url, String> {
+    let next = current
+        .join(location)
+        .map_err(|_| "invalid redirect target".to_string())?;
+    validate_public_url(next.as_str())
+}
+
+fn content_length_allowed(len: Option<u64>, max_bytes: usize) -> bool {
+    match len {
+        Some(len) => len <= max_bytes as u64,
+        None => true,
+    }
 }
 
 async fn get_limited(
@@ -407,9 +489,10 @@ async fn get_limited(
     max_bytes: usize,
     kind: ContentKind,
 ) -> Result<(Url, String, Vec<u8>), String> {
+    let client = client()?;
     let mut current = validate_public_url(start.as_str())?;
     for _ in 0..=MAX_REDIRECTS {
-        let resp = client()
+        let resp = client
             .get(current.clone())
             .header(reqwest::header::ACCEPT, kind.accept_header())
             .send()
@@ -431,10 +514,7 @@ async fn get_limited(
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| "redirect without location".to_string())?;
-            let next = current
-                .join(location)
-                .map_err(|_| "invalid redirect target".to_string())?;
-            current = validate_public_url(next.as_str())?;
+            current = resolve_redirect(&current, location)?;
             continue;
         }
         if !status.is_success() {
@@ -449,10 +529,8 @@ async fn get_limited(
         if !kind.accepts(&content_type) {
             return Err("unexpected content-type".to_string());
         }
-        if let Some(len) = resp.content_length() {
-            if len as usize > max_bytes {
-                return Err("response too large".to_string());
-            }
+        if !content_length_allowed(resp.content_length(), max_bytes) {
+            return Err("response too large".to_string());
         }
         let bytes = read_limited(resp, max_bytes).await?;
         return Ok((current, content_type, bytes));
@@ -501,6 +579,7 @@ fn parse_html_meta(html: &str) -> HtmlMeta {
     let lower = html.to_ascii_lowercase();
     let mut metas: Vec<(String, String)> = Vec::new();
     let mut title_tag: Option<String> = None;
+    let mut title_search_done = false;
     let mut pos = 0usize;
     while let Some(rel) = lower[pos..].find('<') {
         let start = pos + rel;
@@ -533,9 +612,15 @@ fn parse_html_meta(html: &str) -> HtmlMeta {
         } else if trimmed.starts_with("title")
             && (trimmed.len() == 5 || !trimmed.as_bytes()[5].is_ascii_alphanumeric())
         {
-            if let Some(close_rel) = lower[end..].find("</title") {
-                let raw = &html[end + 1..end + close_rel];
-                title_tag = Some(decode_html_entities(raw));
+            // Scan for the closing tag at most once: either the first title is
+            // captured, or no closing tag exists anywhere later, so repeated
+            // unclosed <title> tags cannot trigger quadratic rescanning.
+            if !title_search_done {
+                title_search_done = true;
+                if let Some(close_rel) = lower[end..].find("</title") {
+                    let raw = &html[end + 1..end + close_rel];
+                    title_tag = Some(decode_html_entities(raw));
+                }
             }
         }
         pos = end + 1;
@@ -688,9 +773,17 @@ fn decode_entity(entity: &str) -> Option<char> {
     }
 }
 
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+    )
+}
+
 fn normalize_text(input: &str, max_chars: usize) -> String {
     let cleaned: String = input
         .chars()
+        .filter(|c| !is_invisible_format_char(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -819,6 +912,10 @@ mod tests {
         assert_eq!(normalize_text("  A\n\tB  ", 200), "A B");
         assert_eq!(normalize_text("abcdef", 3), "abc");
         assert_eq!(
+            normalize_text("A\u{200b}B\u{202e}C\u{2060}D\u{feff}E", 200),
+            "ABCDE"
+        );
+        assert_eq!(
             decode_html_entities("A &amp; B &#39;x&#x27; &lt;y&gt;"),
             "A & B 'x' <y>"
         );
@@ -832,5 +929,100 @@ mod tests {
         assert!(!is_public_ip("169.254.169.254".parse().unwrap()));
         assert!(!is_public_ip("::1".parse().unwrap()));
         assert!(!is_public_ip("::ffff:192.168.0.1".parse().unwrap()));
+        for bad in [
+            "64:ff9b::a9fe:a9fe",
+            "2002::1",
+            "2001::1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:db8::1",
+            "fec0::1",
+        ] {
+            assert!(!is_public_ip(bad.parse().unwrap()), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn client_builds() {
+        assert!(client().is_ok());
+    }
+
+    #[test]
+    fn repeated_title_tags_parse_in_bounded_time() {
+        let html = "<title>".repeat(20_000);
+        let started = std::time::Instant::now();
+        let meta = parse_html_meta(&html);
+        let elapsed = started.elapsed();
+        assert_eq!(meta.title, None);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "parsing took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn first_title_tag_wins() {
+        let meta = parse_html_meta(
+            "<html><head><title>First Title</title><title>Second Title</title></head></html>",
+        );
+        assert_eq!(meta.title.as_deref(), Some("First Title"));
+    }
+
+    #[test]
+    fn resolve_redirect_accepts_safe_relative_targets() {
+        let base = Url::parse("https://example.com/a/b").unwrap();
+        let relative = resolve_redirect(&base, "/next").unwrap();
+        assert_eq!(relative.as_str(), "https://example.com/next");
+        let protocol_relative = resolve_redirect(&base, "//example.com/x").unwrap();
+        assert_eq!(protocol_relative.as_str(), "https://example.com/x");
+    }
+
+    #[test]
+    fn resolve_redirect_rejects_unsafe_targets() {
+        let base = Url::parse("https://example.com/a").unwrap();
+        for bad in [
+            "file:///x",
+            "https://user:pass@example.com/",
+            "http://127.0.0.1/",
+            "http://localhost/",
+            "https://example.com:8443/",
+        ] {
+            assert!(resolve_redirect(&base, bad).is_err(), "should reject {bad}");
+        }
+    }
+
+    #[test]
+    fn content_length_cap_is_enforced() {
+        assert!(content_length_allowed(None, 10));
+        assert!(content_length_allowed(Some(10), 10));
+        assert!(!content_length_allowed(Some(11), 10));
+    }
+
+    #[test]
+    fn parses_open_graph_tags_with_varied_attributes() {
+        let html = r#"<HTML><HEAD>
+            <META PROPERTY='og:title' CONTENT='Single Quoted'>
+            <meta content="Description First" property="og:description">
+            <meta name='og:site_name' content='Site &amp; Name'>
+            <META CONTENT='https://cdn.example.com/a.png' PROPERTY='og:image'>
+        </HEAD></HTML>"#;
+        let meta = parse_html_meta(html);
+        assert_eq!(meta.title.as_deref(), Some("Single Quoted"));
+        assert_eq!(meta.description.as_deref(), Some("Description First"));
+        assert_eq!(meta.site_name.as_deref(), Some("Site & Name"));
+        assert_eq!(meta.image.as_deref(), Some("https://cdn.example.com/a.png"));
+    }
+
+    #[test]
+    fn rejects_too_long_urls() {
+        let prefix = "https://example.com/";
+        let at_limit = format!("{prefix}{}", "a".repeat(MAX_URL_LEN - prefix.len()));
+        assert!(validate_public_url(&at_limit).is_ok());
+        let over_limit = format!("{prefix}{}", "a".repeat(MAX_URL_LEN - prefix.len() + 1));
+        assert_eq!(
+            validate_public_url(&over_limit).unwrap_err(),
+            "url too long"
+        );
     }
 }
