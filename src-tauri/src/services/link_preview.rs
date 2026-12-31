@@ -744,14 +744,15 @@ fn decode_html_entities(input: &str) -> String {
     let mut i = 0usize;
     while i < input.len() {
         if input.as_bytes()[i] == b'&' {
-            if let Some(rel_end) = input[i..].find(';') {
-                if rel_end <= 12 {
-                    let entity = &input[i + 1..i + rel_end];
-                    if let Some(ch) = decode_entity(entity) {
-                        out.push(ch);
-                        i += rel_end + 1;
-                        continue;
-                    }
+            let tail = &input[i + 1..];
+            // Bound the scan to 12 bytes: `;` is ASCII and cannot occur inside
+            // a multi-byte UTF-8 sequence, so slicing at its offset is safe.
+            if let Some(rel_end) = tail.as_bytes().iter().take(12).position(|&b| b == b';') {
+                let entity = &tail[..rel_end];
+                if let Some(ch) = decode_entity(entity) {
+                    out.push(ch);
+                    i += 1 + rel_end + 1;
+                    continue;
                 }
             }
         }
@@ -928,6 +929,28 @@ mod tests {
             decode_html_entities("A &amp; B &#39;x&#x27; &lt;y&gt;"),
             "A & B 'x' <y>"
         );
+    }
+
+    #[test]
+    fn html_entity_flood_parses_in_bounded_time() {
+        let flood = "&".repeat(512 * 1024);
+        let html = format!(
+            r#"<html><head><meta name="description" content="{flood}"><title>{flood}</title></head></html>"#
+        );
+        let started = std::time::Instant::now();
+        let meta = parse_html_meta(&html);
+        let elapsed = started.elapsed();
+        let expected_description = "&".repeat(MAX_DESCRIPTION_CHARS);
+        let expected_title = "&".repeat(MAX_TITLE_CHARS);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "parsing took too long: {elapsed:?}"
+        );
+        assert_eq!(
+            meta.description.as_deref(),
+            Some(expected_description.as_str())
+        );
+        assert_eq!(meta.title.as_deref(), Some(expected_title.as_str()));
     }
 
     #[test]
