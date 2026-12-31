@@ -121,20 +121,20 @@ impl ContentKind {
     }
 }
 
+static FETCH_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+
 /// Fetch oEmbed or Open Graph metadata for a URL.
 pub async fn fetch_link_preview(raw_url: &str) -> Result<LinkPreview, String> {
-    let _permit = fetch_semaphore()
-        .acquire()
-        .await
-        .map_err(|_| "concurrency limit closed".to_string())?;
-    tokio::time::timeout(Duration::from_secs(10), fetch_link_preview_inner(raw_url))
-        .await
-        .map_err(|_| "timeout".to_string())?
-}
-
-fn fetch_semaphore() -> &'static tokio::sync::Semaphore {
-    static SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
-    SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES))
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let _permit = FETCH_SEMAPHORE
+            .get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES))
+            .acquire()
+            .await
+            .map_err(|_| "preview fetch unavailable".to_string())?;
+        fetch_link_preview_inner(raw_url).await
+    })
+    .await
+    .map_err(|_| "preview fetch timed out".to_string())?
 }
 
 async fn fetch_link_preview_inner(raw_url: &str) -> Result<LinkPreview, String> {
@@ -183,10 +183,8 @@ async fn fetch_opengraph(url: &Url) -> Result<LinkPreview, String> {
         get_limited(url.clone(), MAX_HTML_BYTES, ContentKind::Html).await?;
     let html = String::from_utf8_lossy(&bytes);
     let meta = parse_html_meta(&html);
-    let has_metadata = meta.title.is_some()
-        || meta.description.is_some()
-        || meta.site_name.is_some()
-        || meta.image.is_some();
+    let has_text_metadata =
+        meta.title.is_some() || meta.description.is_some() || meta.site_name.is_some();
     let fallback_host = final_url
         .host_str()
         .unwrap_or("")
@@ -209,11 +207,7 @@ async fn fetch_opengraph(url: &Url) -> Result<LinkPreview, String> {
         },
         None => None,
     };
-    let provider = if has_metadata {
-        "opengraph"
-    } else {
-        "fallback"
-    };
+    let provider = opengraph_provider(has_text_metadata, image_data_url.is_some());
     log::debug!(
         "[LinkPreview] provider={} host={}",
         provider,
@@ -227,6 +221,19 @@ async fn fetch_opengraph(url: &Url) -> Result<LinkPreview, String> {
         image_data_url,
         provider: provider.to_string(),
     })
+}
+
+/// Decide the preview provider for an Open Graph page.
+///
+/// The injected script skips `fallback` responses so a hostname-only card
+/// never hides Messenger's own domain-only fallback. A page with no text
+/// metadata is therefore only `opengraph` when its thumbnail actually loaded.
+fn opengraph_provider(has_text_metadata: bool, has_image: bool) -> &'static str {
+    if has_text_metadata || has_image {
+        "opengraph"
+    } else {
+        "fallback"
+    }
 }
 
 async fn fetch_image_data_url(url: Url) -> Option<String> {
@@ -446,8 +453,10 @@ fn client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
-                log::debug!("[LinkPreview] rustls provider install failed: {err:?}");
+            if rustls::crypto::CryptoProvider::get_default().is_none() {
+                if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
+                    log::debug!("[LinkPreview] rustls provider install: {err:?}");
+                }
             }
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -1012,6 +1021,14 @@ mod tests {
         assert_eq!(meta.description.as_deref(), Some("Description First"));
         assert_eq!(meta.site_name.as_deref(), Some("Site & Name"));
         assert_eq!(meta.image.as_deref(), Some("https://cdn.example.com/a.png"));
+    }
+
+    #[test]
+    fn opengraph_provider_requires_text_metadata_or_image() {
+        assert_eq!(opengraph_provider(true, false), "opengraph");
+        assert_eq!(opengraph_provider(true, true), "opengraph");
+        assert_eq!(opengraph_provider(false, true), "opengraph");
+        assert_eq!(opengraph_provider(false, false), "fallback");
     }
 
     #[test]

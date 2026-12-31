@@ -16,6 +16,7 @@
   "permissions": [
     "allow-js-log",
     "allow-open-external",
+    "allow-fetch-link-preview",
     "allow-open-popup",
     "allow-pick-save-path",
     "allow-write-file-bytes",

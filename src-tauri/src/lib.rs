@@ -5496,6 +5496,7 @@ pub fn run() {
             commands::load_snapshot,
             commands::clear_all_data,
             commands::open_external,
+            commands::fetch_link_preview,
             commands::set_zoom,
             commands::get_zoom,
             commands::check_for_update,

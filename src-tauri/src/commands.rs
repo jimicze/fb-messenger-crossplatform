@@ -1062,6 +1062,17 @@ fn open_external_url(app: &AppHandle, url: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Fetch external link metadata and optional thumbnail for a preview card.
+///
+/// Callable from remote messenger.com JS, so all URL/SSRF/body-size limits
+/// live in `services::link_preview`.
+#[tauri::command]
+pub async fn fetch_link_preview(
+    url: String,
+) -> Result<crate::services::link_preview::LinkPreview, String> {
+    crate::services::link_preview::fetch_link_preview(&url).await
+}
+
 /// IPC command — create a Messenger call popup window.
 ///
 /// WKWebView (macOS) does not invoke `createWebViewWith` for blank-URL

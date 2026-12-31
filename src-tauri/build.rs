@@ -43,6 +43,7 @@ fn main() {
         "load_snapshot",
         "clear_all_data",
         "open_external",
+        "fetch_link_preview",
         "set_zoom",
         "get_zoom",
         "check_for_update",
