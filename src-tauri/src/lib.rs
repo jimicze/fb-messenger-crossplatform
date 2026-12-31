@@ -2700,12 +2700,14 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     var FAIL_TTL_MS = 5 * 60 * 1000;
     var SUCCESS_TTL_MS = 30 * 60 * 1000;
     var MAX_CACHE_ENTRIES = 200;
+    var MAX_CACHE_CHARS = 8 * 1024 * 1024;
     var SCAN_DEBOUNCE_MS = 600;
     var INTERNAL_HOSTS = [
         'messenger.com', 'facebook.com', 'fbcdn.net', 'fbsbx.com',
         'fb.com', 'meta.com', 'instagram.com'
     ];
     var previewCache = new Map();
+    var cacheChars = 0;
     var inflight = new Map();
     var articleSettled = new WeakMap();
     var articlePending = new WeakMap();
@@ -2952,12 +2954,45 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         log('card injected host=' + safeHost(urlStr) + ' provider=' + (preview.provider || '?'));
     }
 
+    function cacheEntrySize(entry) {
+        if (entry.status === 'loaded' && entry.preview) {
+            var p = entry.preview;
+            return 256 + String(p.url || '').length + String(p.title || '').length
+                + String(p.description || '').length + String(p.siteName || '').length
+                + String(p.imageDataUrl || '').length + String(p.provider || '').length;
+        }
+        return 128;
+    }
+
+    function cacheDelete(url) {
+        var entry = previewCache.get(url);
+        if (!entry) return;
+        cacheChars -= entry.chars || 0;
+        if (cacheChars < 0) cacheChars = 0;
+        previewCache.delete(url);
+    }
+
     function cacheSet(url, entry) {
-        if (previewCache.size >= MAX_CACHE_ENTRIES && !previewCache.has(url)) {
+        var now = Date.now();
+        previewCache.forEach(function(existing, key) {
+            if (!existing) return;
+            var expired =
+                (existing.status === 'loaded' && now - existing.at > SUCCESS_TTL_MS) ||
+                (existing.status === 'failed' && now > existing.until);
+            if (expired) cacheDelete(key);
+        });
+        if (previewCache.has(url)) cacheDelete(url);
+        entry.chars = cacheEntrySize(entry);
+        while (
+            previewCache.size > 0 &&
+            (previewCache.size >= MAX_CACHE_ENTRIES || cacheChars + entry.chars > MAX_CACHE_CHARS)
+        ) {
             var first = previewCache.keys().next().value;
-            if (first !== undefined) previewCache.delete(first);
+            if (first === undefined) break;
+            cacheDelete(first);
         }
         previewCache.set(url, entry);
+        cacheChars += entry.chars;
     }
 
     function cachedPreview(url) {
@@ -2965,16 +3000,20 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         if (!entry) return undefined;
         if (entry.status === 'loaded') {
             if (Date.now() - entry.at > SUCCESS_TTL_MS) {
-                previewCache.delete(url);
+                cacheDelete(url);
                 return undefined;
             }
+            previewCache.delete(url);
+            previewCache.set(url, entry);
             return entry.preview;
         }
         if (entry.status === 'failed') {
             if (Date.now() > entry.until) {
-                previewCache.delete(url);
+                cacheDelete(url);
                 return undefined;
             }
+            previewCache.delete(url);
+            previewCache.set(url, entry);
             return null;
         }
         return undefined;
@@ -3076,10 +3115,12 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         Object.keys(candidates).forEach(function(url) {
             if (hasNativeRichPreview(article, url)) {
                 removeCardsFor(article, url);
-                var restorable = findFallbackAttachments(article, url);
-                for (var r = 0; r < restorable.length; r++) restoreFallback(restorable[r]);
                 var hiddenAnchors = findHiddenAttachments(article, url);
-                for (var d = 0; d < hiddenAnchors.length; d++) restoreFallback(hiddenAnchors[d]);
+                for (var d = 0; d < hiddenAnchors.length; d++) {
+                    if (!isFallbackAttachment(hiddenAnchors[d], url)) restoreFallback(hiddenAnchors[d]);
+                }
+                var fallbackAnchors = findFallbackAttachments(article, url);
+                for (var f = 0; f < fallbackAnchors.length; f++) hideFallback(fallbackAnchors[f]);
                 return;
             }
             if (hasCard(article, url)) {
@@ -3128,7 +3169,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         try {
             var articles = document.querySelectorAll(SELECTOR_ARTICLE);
             for (var i = 0; i < articles.length; i++) scanArticle(articles[i]);
-            if (!initialScanLogged) {
+            if (!initialScanLogged && articles.length > 0) {
                 initialScanLogged = true;
                 log('initial scan articles=' + articles.length);
             }
@@ -10246,8 +10287,14 @@ mod tests {
             assert!(LINK_PREVIEW_SCRIPT.contains("if (hasCard(article, url)) {"));
             assert!(LINK_PREVIEW_SCRIPT.contains("if (hasNativeRichPreview(article, url)) {"));
             assert!(LINK_PREVIEW_SCRIPT.contains("removeCardsFor(article, url);"));
-            assert!(LINK_PREVIEW_SCRIPT.contains("restoreFallback(restorable[r]);"));
-            assert!(LINK_PREVIEW_SCRIPT.contains("restoreFallback(hiddenAnchors[d]);"));
+            // In-place upgraded hidden anchors (no longer fallback-classified)
+            // are restored, while pure fallback anchors coexisting with a
+            // native rich preview stay hidden instead of being revealed.
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "if (!isFallbackAttachment(hiddenAnchors[d], url)) restoreFallback(hiddenAnchors[d]);"
+            ));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("restorable"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("hideFallback(fallbackAnchors[f]);"));
             assert!(
                 LINK_PREVIEW_SCRIPT.contains("if (hasNativeRichPreview(article, urlStr)) return;")
             );
@@ -10299,6 +10346,36 @@ mod tests {
         }
 
         #[test]
+        fn bounds_cache_memory_prunes_expired_and_touches_lru() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("MAX_CACHE_ENTRIES = 200"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("var MAX_CACHE_CHARS = 8 * 1024 * 1024;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("var cacheChars = 0;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function cacheEntrySize(entry)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("return 256 + String(p.url || '').length"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("String(p.imageDataUrl || '').length"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("return 128;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function cacheDelete(url)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("cacheChars -= entry.chars || 0;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("entry.chars = cacheEntrySize(entry);"));
+            // Expired loaded/failed entries are pruned before eviction.
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("(existing.status === 'loaded' && now - existing.at > SUCCESS_TTL_MS)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("(existing.status === 'failed' && now > existing.until)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (expired) cacheDelete(key);"));
+            // Oldest entries are evicted until both entry and char budgets fit.
+            assert!(LINK_PREVIEW_SCRIPT.contains("previewCache.size >= MAX_CACHE_ENTRIES"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("cacheChars + entry.chars > MAX_CACHE_CHARS"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (first === undefined) break;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("cacheChars += entry.chars;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (previewCache.has(url)) cacheDelete(url);"));
+            // Valid hits are re-inserted as newest (LRU) without touching cacheChars.
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("previewCache.delete(url);\n            previewCache.set(url, entry);"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("previewCache.delete(first)"));
+        }
+
+        #[test]
         fn settles_per_article_url_and_upgrades_timers() {
             // Settle window is tracked per (article, URL), not per article.
             assert!(LINK_PREVIEW_SCRIPT.contains("var articleSettled = new WeakMap();"));
@@ -10335,8 +10412,12 @@ mod tests {
             assert!(LINK_PREVIEW_SCRIPT.contains("scheduleScan(SCAN_DEBOUNCE_MS);"));
             // Avoid forced-layout innerText reads; textContent only.
             assert!(!LINK_PREVIEW_SCRIPT.contains("innerText"));
-            // One-time diagnostic so a selector miss is visible in logs.
+            // One-time diagnostic so a selector miss is visible in logs; wait
+            // for the first scan that actually sees articles (React mounts late).
             assert!(LINK_PREVIEW_SCRIPT.contains("var initialScanLogged = false;"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("if (!initialScanLogged && articles.length > 0) {")
+            );
             assert!(LINK_PREVIEW_SCRIPT.contains("initial scan articles=' + articles.length"));
             // Synchronous invoke throws / non-promise returns are contained
             // and cached as failures with a safe reason string.
