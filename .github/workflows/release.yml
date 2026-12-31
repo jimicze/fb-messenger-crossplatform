@@ -779,6 +779,8 @@ jobs:
           WINGET_PAT: ${{ secrets.WINGET_PAT }}
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+
           if (-not $env:WINGET_PAT) {
             Write-Host "WINGET_PAT secret not set — skipping winget manifest update"
             exit 0
@@ -788,32 +790,26 @@ jobs:
           $VERSION = $TAG.TrimStart('v')
           $BASE    = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$TAG"
 
+          $forkRepo       = "jimicze/winget-pkgs"
+          $upstreamRepo   = "microsoft/winget-pkgs"
+          $upstreamBranch = "master"
+
+          $headers = @{
+            Authorization          = "Bearer $env:WINGET_PAT"
+            Accept                 = "application/vnd.github+json"
+            "User-Agent"           = "github-actions"
+            "X-GitHub-Api-Version" = "2022-11-28"
+          }
+
           # Check whether the package already exists in the winget-pkgs registry.
           # Until the initial PR (submitted manually for v1.3.1) is merged, the
           # package folder does not exist and wingetcreate update would exit 1.
-          $pkgApi = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/j/jimicze/MessengerX"
+          $pkgApi = "https://api.github.com/repos/$upstreamRepo/contents/manifests/j/jimicze/MessengerX"
           try {
-            $null = Invoke-RestMethod -Uri $pkgApi `
-              -Headers @{ Authorization = "Bearer $env:WINGET_PAT"; "User-Agent" = "github-actions" } `
-              -ErrorAction Stop
+            $null = Invoke-RestMethod -Uri $pkgApi -Headers $headers
           } catch {
             Write-Host "Package jimicze.MessengerX not yet in winget registry (initial PR pending merge) — skipping update"
             exit 0
-          }
-
-          # Sync the fork (jimicze/winget-pkgs) with upstream (microsoft/winget-pkgs)
-          # before calling wingetcreate — otherwise wingetcreate fails with
-          # "The forked repository could not be synced with the upstream commits."
-          try {
-            $syncResult = Invoke-RestMethod -Method POST `
-              -Uri "https://api.github.com/repos/jimicze/winget-pkgs/merge-upstream" `
-              -Headers @{ Authorization = "Bearer $env:WINGET_PAT"; "User-Agent" = "github-actions" } `
-              -Body '{"branch":"master"}' `
-              -ContentType "application/json" `
-              -ErrorAction Stop
-            Write-Host "Fork synced: $($syncResult.merge_type) — $($syncResult.message)"
-          } catch {
-            Write-Host "Fork sync warning (non-fatal): $_"
           }
 
           # Download wingetcreate
@@ -830,6 +826,9 @@ jobs:
                    "$BASE/Messenger.X_${VERSION}_arm64-setup.exe" `
             --token $env:WINGET_PAT `
             --out $manifestDir
+          if ($LASTEXITCODE -ne 0) {
+            throw "wingetcreate update failed with exit code $LASTEXITCODE"
+          }
 
           $generatedManifestDir = Join-Path $manifestDir "manifests\j\jimicze\MessengerX\$VERSION"
 
@@ -850,8 +849,80 @@ jobs:
             Write-Host "WARNING: locale manifest not found at $localePath"
           }
 
-          # Submit the patched manifest as a PR to microsoft/winget-pkgs
-          .\wingetcreate.exe submit $generatedManifestDir `
-            --token $env:WINGET_PAT
+          # Submit the patched manifest as a PR to microsoft/winget-pkgs.
+          # Do NOT use `wingetcreate submit`: it force-syncs the fork's master via
+          # merge-upstream whenever the fork is behind upstream. That sync fails with
+          # HTTP 422 if upstream changed .github/workflows/* and the PAT lacks the
+          # `workflow` scope. Instead branch directly from upstream master and open
+          # the PR via the API — this never touches the fork's master branch.
+          $prTitle = "jimicze.MessengerX version $VERSION"
 
-          Write-Host "winget manifest submitted for ${VERSION}"
+          $upstreamRef = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/$upstreamRepo/git/ref/heads/$upstreamBranch" `
+            -Headers $headers
+          $baseSha     = $upstreamRef.object.sha
+          $baseCommit  = Invoke-RestMethod `
+            -Uri "https://api.github.com/repos/$forkRepo/git/commits/$baseSha" `
+            -Headers $headers
+          $baseTreeSha = $baseCommit.tree.sha
+
+          $manifestFiles = Get-ChildItem -Path $generatedManifestDir -File
+          if (-not $manifestFiles) {
+            throw "No generated manifest files found in $generatedManifestDir"
+          }
+          $treeEntries = @()
+          foreach ($file in $manifestFiles) {
+            $treeEntries += @{
+              path    = "manifests/j/jimicze/MessengerX/$VERSION/$($file.Name)"
+              mode    = "100644"
+              type    = "blob"
+              content = [System.IO.File]::ReadAllText($file.FullName)
+            }
+          }
+
+          $newTree = Invoke-RestMethod -Method POST `
+            -Uri "https://api.github.com/repos/$forkRepo/git/trees" `
+            -Headers $headers -ContentType "application/json; charset=utf-8" `
+            -Body (@{ base_tree = $baseTreeSha; tree = $treeEntries } | ConvertTo-Json -Depth 10)
+          $newCommit = Invoke-RestMethod -Method POST `
+            -Uri "https://api.github.com/repos/$forkRepo/git/commits" `
+            -Headers $headers -ContentType "application/json; charset=utf-8" `
+            -Body (@{ message = $prTitle; tree = $newTree.sha; parents = @($baseSha) } | ConvertTo-Json -Depth 10)
+
+          $branchName = "jimicze.MessengerX-$VERSION-$($env:GITHUB_RUN_ID)-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+          $branchCreated = $false
+          try {
+            $null = Invoke-RestMethod -Method POST `
+              -Uri "https://api.github.com/repos/$forkRepo/git/refs" `
+              -Headers $headers -ContentType "application/json; charset=utf-8" `
+              -Body (@{ ref = "refs/heads/$branchName"; sha = $newCommit.sha } | ConvertTo-Json)
+            $branchCreated = $true
+
+            $prBody = (Invoke-WebRequest `
+              -Uri "https://raw.githubusercontent.com/$upstreamRepo/$upstreamBranch/.github/PULL_REQUEST_TEMPLATE.md" `
+              -UseBasicParsing).Content
+
+            $pr = Invoke-RestMethod -Method POST `
+              -Uri "https://api.github.com/repos/$upstreamRepo/pulls" `
+              -Headers $headers -ContentType "application/json; charset=utf-8" `
+              -Body (@{
+                title = $prTitle
+                head  = "jimicze:${branchName}"
+                base  = $upstreamBranch
+                body  = $prBody
+              } | ConvertTo-Json -Depth 10)
+
+            Write-Host "winget manifest PR opened: $($pr.html_url)"
+          } catch {
+            $submitError = $_
+            if ($branchCreated) {
+              try {
+                Invoke-RestMethod -Method DELETE `
+                  -Uri "https://api.github.com/repos/$forkRepo/git/refs/heads/$branchName" `
+                  -Headers $headers | Out-Null
+              } catch {
+                Write-Host "Failed to clean up branch ${branchName}: $_"
+              }
+            }
+            throw $submitError
+          }
