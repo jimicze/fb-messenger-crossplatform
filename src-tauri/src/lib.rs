@@ -910,20 +910,12 @@ const UNREAD_OBSERVER_SCRIPT: &str = r#"
                 }
             }
             
-            // Strategy 6: Save full DOM snapshot
-            try {
-                var html = document.documentElement.outerHTML;
-                window.__TAURI__.core.invoke('save_dom_snapshot', { html: html })
-                    .then(function(path) {
-                        jlog('[Diag] Snapshot saved: ' + path);
-                    })
-                    .catch(function(e) {
-                        jlog('[Diag] Snapshot save failed: ' + e);
-                    });
-            } catch(e) {
-                jlog('[Diag] Snapshot error: ' + e.message);
-            }
-            
+            // Strategy 6 (removed): a full-page HTML snapshot used to be
+            // saved here on the first unread scan. It could contain private
+            // conversations, was written outside the `snapshots/` cache
+            // directory and survived logout/clear-data. Diagnostics now stay
+            // in the log only.
+
             jlog('[Diag] === DOM Diagnostic End ===');
             
         } catch(e) {
@@ -2078,6 +2070,49 @@ fn build_offline_banner_script(banner_text: &str) -> String {
     )
 }
 
+/// Builds the injection script that renders a cached HTML snapshot for
+/// offline viewing.
+///
+/// The snapshot is Messenger HTML captured from the remote page. Rendering it
+/// with `document.write` in the local `loading.html` document would execute
+/// its `<script>` tags and inline handlers with **local-origin IPC
+/// privileges** — a remote page could persist a snapshot that later calls
+/// every command granted by `capabilities/default.json` (`clear_all_data`,
+/// `set_autostart`, …). Render it in an iframe with an empty `sandbox`
+/// attribute instead: scripts, same-origin access, forms, popups and top
+/// navigation are all blocked. A `<base>` tag keeps Messenger asset URLs
+/// resolving instead of falling back to `tauri://localhost`.
+fn build_offline_snapshot_inject(snapshot_html: &str, banner_text: &str) -> String {
+    let snapshot_json = serde_json::to_string(snapshot_html).unwrap_or_else(|_| "\"\"".to_string());
+    let banner_json = serde_json::to_string(banner_text).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function(){{
+    var snapshot = {snapshot};
+    var base = '<base href="https://www.messenger.com/">';
+    var head = /<head([^>]*)>/i.exec(snapshot);
+    if (head) {{
+        snapshot = snapshot.replace(head[0], head[0] + base);
+    }} else {{
+        snapshot = '<head>' + base + '</head>' + snapshot;
+    }}
+    var frame = document.createElement('iframe');
+    // Empty sandbox: no scripts, no same-origin access, no forms, no popups.
+    frame.setAttribute('sandbox', '');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
+    frame.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;width:100%;height:100%;border:0;background:#fff;z-index:999998;';
+    frame.srcdoc = snapshot;
+    document.body.appendChild(frame);
+    var b=document.createElement('div');
+    b.id='__messenger_offline_banner__';
+    b.style.cssText='display:block;position:fixed;top:0;left:0;right:0;z-index:999999;background:#f0ad4e;color:#fff;text-align:center;padding:8px 16px;font-size:13px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;';
+    b.textContent={banner};
+    if(document.body)document.body.prepend(b);
+}})()"#,
+        snapshot = snapshot_json,
+        banner = banner_json,
+    )
+}
+
 /// Builds the scrollbar fix injection script with platform-specific behaviour.
 ///
 /// **Root cause (discovered after 6 failed CSS attempts):**
@@ -2727,12 +2762,41 @@ const WINDOW_OPEN_OVERRIDE_SCRIPT: &str = r#"
         return null;
     }
 
+    // Fallback used when the Tauri IPC bridge is unavailable or the
+    // `open_external` invoke is rejected (e.g. a capability/ACL regression).
+    // Navigating to a Facebook link-shim URL makes Tauri's `on_navigation`
+    // policy resolve the `u` target and open it in the system browser while
+    // blocking the in-app navigation. Using the shim (instead of navigating
+    // straight to the target) matters for allowlisted hosts such as
+    // google.com and localhost — a direct navigation would load those inside
+    // the WebView instead of opening the browser.
+    function openExternalFallback(urlStr, reason) {
+        jlog('External open via IPC failed (' + reason + ') — falling back to link shim: ' + urlStr);
+        try {
+            window.location.assign(
+                'https://l.facebook.com/l.php?u=' + encodeURIComponent(urlStr)
+            );
+        } catch(e) {
+            jlog('External navigation fallback failed: ' + e);
+        }
+    }
+
     function openExternal(urlStr) {
         jlog('External URL — routing to system browser: ' + urlStr);
         try {
-            window.__TAURI__.core.invoke('open_external', { url: urlStr });
+            var invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+            if (typeof invoke !== 'function') {
+                openExternalFallback(urlStr, 'IPC bridge missing');
+                return;
+            }
+            var pending = invoke('open_external', { url: urlStr });
+            if (pending && typeof pending.catch === 'function') {
+                pending.catch(function(e) {
+                    openExternalFallback(urlStr, 'invoke rejected: ' + e);
+                });
+            }
         } catch(e) {
-            jlog('Failed to open external URL via invoke: ' + e);
+            openExternalFallback(urlStr, 'invoke threw: ' + e);
         }
     }
 
@@ -2896,22 +2960,17 @@ const WINDOW_OPEN_OVERRIDE_SCRIPT: &str = r#"
     // -----------------------------------------------------------------------
     async function downloadSaveAs(blobUrl, suggestedFilename) {
         try {
-            // 1. Show native "Save As" dialog (async, non-blocking).
-            var path = await window.__TAURI__.core.invoke('pick_save_path', {
-                suggestedFilename: suggestedFilename
-            });
-            if (!path) {
-                jlog('download save-as: user cancelled');
-                return;
-            }
-
-            // 2. Fetch the blob data from the in-memory Blob store.
+            // 1. Fetch the blob data first. The file extension must be
+            //    resolved BEFORE the save dialog: `write_file_bytes` enforces
+            //    exact-path approval, so appending an extension after the
+            //    dialog would make the approved path and the written path
+            //    differ and the download would be rejected.
             jlog('download save-as: fetching ' + blobUrl);
             var response = await fetch(blobUrl);
 
-            // 3. If the chosen path lacks a file extension, derive one
-            //    from the response Content-Type header (e.g. image/jpeg → .jpg).
-            if (path.indexOf('.') <= path.lastIndexOf('/')) {
+            var name = String(suggestedFilename || 'download');
+            var lastSlash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+            if (name.lastIndexOf('.') <= lastSlash) {
                 var ct = (response.headers.get('Content-Type') || '');
                 var semi = ct.indexOf(';');
                 if (semi >= 0) ct = ct.substring(0, semi);
@@ -2924,10 +2983,20 @@ const WINDOW_OPEN_OVERRIDE_SCRIPT: &str = r#"
                     'video/webm': '.webm', 'audio/mpeg': '.mp3',
                     'audio/ogg': '.ogg',
                 })[ct] || '';
-                if (ext) path += ext;
+                if (ext) name += ext;
             }
 
-            // 4. Convert the response to a byte array and write to disk.
+            // 2. Show native "Save As" dialog (async, non-blocking).
+            var path = await window.__TAURI__.core.invoke('pick_save_path', {
+                suggestedFilename: name
+            });
+            if (!path) {
+                jlog('download save-as: user cancelled');
+                return;
+            }
+
+            // 3. Convert the response to a byte array and write to the exact
+            //    approved path (no post-dialog rewriting).
             var buffer = await response.arrayBuffer();
             var data = Array.from(new Uint8Array(buffer));
 
@@ -5411,6 +5480,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        .manage(commands::ApprovedSavePaths::default())
         .setup(|app| {
             setup_app(app)?;
             Ok(())
@@ -5540,6 +5610,13 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // startup; failures are logged and ignored so this never blocks boot.
     if let Ok(log_dir) = app.path().app_log_dir() {
         prune_old_logs(&log_dir, "messengerx", LOG_RETENTION_DAYS);
+    }
+
+    // Remove legacy full-page DOM snapshots left in the app-data root by
+    // older builds. They can contain private conversations and are not
+    // covered by the `snapshots/` cache cleanup.
+    if let Err(e) = services::cache::clear_dom_snapshots(app.handle()) {
+        log::warn!("[MessengerX] Failed to clear legacy DOM snapshots: {e}");
     }
 
     if let Err(e) = services::notification::initialize() {
@@ -7056,21 +7133,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let has_cache = if let Ok(Some(snapshot)) =
                 services::cache::load_latest_snapshot(&fallback_handle)
             {
-                let html_json = serde_json::to_string(&snapshot.html).unwrap_or_default();
-                let inject = format!(
-                    r#"(function(){{
-    document.open();
-    document.write({html});
-    document.close();
-    var b=document.createElement('div');
-    b.id='__messenger_offline_banner__';
-    b.style.cssText='display:block;position:fixed;top:0;left:0;right:0;z-index:999999;background:#f0ad4e;color:#fff;text-align:center;padding:8px 16px;font-size:13px;font-weight:500;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;';
-    b.textContent='{banner}';
-    if(document.body)document.body.prepend(b);
-}})()"#,
-                    html = html_json,
-                    banner = offline_banner_text,
-                );
+                let inject = build_offline_snapshot_inject(&snapshot.html, &offline_banner_text);
                 fallback_webview.eval(&inject).is_ok()
             } else {
                 false
@@ -7593,6 +7656,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                         if let Err(e) = services::cache::clear_snapshots(handle) {
                             log::warn!("[MessengerX] Failed to clear snapshots during logout: {e}");
                         }
+                        if let Err(e) = services::cache::clear_dom_snapshots(handle) {
+                            log::warn!(
+                                "[MessengerX] Failed to clear legacy DOM snapshots during logout: {e}"
+                            );
+                        }
                         let defaults = crate::commands::AppSettings::default();
                         let _ = services::auth::save_settings(handle, &defaults);
 
@@ -8103,6 +8171,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 "logout" => {
                     if let Err(e) = services::cache::clear_snapshots(&h) {
                         log::warn!("[MessengerX] Failed to clear snapshots during logout: {e}");
+                    }
+                    if let Err(e) = services::cache::clear_dom_snapshots(&h) {
+                        log::warn!(
+                            "[MessengerX] Failed to clear legacy DOM snapshots during logout: {e}"
+                        );
                     }
                     let defaults = commands::AppSettings::default();
                     let _ = services::auth::save_settings(&h, &defaults);
@@ -8695,6 +8768,83 @@ mod tests {
                 SOURCE.matches("popup_shim_decision(").count(),
                 5,
                 "on_new_window (main + nested) must call the shared popup_shim_decision helper (call sites + test needles)"
+            );
+        }
+
+        #[test]
+        fn external_open_falls_back_to_navigation_when_ipc_fails() {
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("function openExternalFallback("),
+                "openExternal must have a navigation fallback for missing/rejected IPC"
+            );
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("https://l.facebook.com/l.php?u="),
+                "the fallback must navigate through the link shim so on_navigation opens the \
+                 system browser even for allowlisted targets (google.com, localhost)"
+            );
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("encodeURIComponent(urlStr)"),
+                "the fallback must encode the target into the shim's `u` parameter"
+            );
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("typeof invoke !== 'function'"),
+                "openExternal must detect a missing Tauri IPC bridge instead of silently swallowing the click"
+            );
+            assert!(
+                WINDOW_OPEN_OVERRIDE_SCRIPT.contains("pending.catch(function(e)"),
+                "openExternal must consume a rejected open_external invoke and use the fallback"
+            );
+        }
+
+        #[test]
+        fn download_resolves_extension_before_the_save_dialog() {
+            let fetch_pos = WINDOW_OPEN_OVERRIDE_SCRIPT
+                .find("var response = await fetch(blobUrl)")
+                .expect("download helper must fetch the blob");
+            let dialog_pos = WINDOW_OPEN_OVERRIDE_SCRIPT
+                .find("invoke('pick_save_path'")
+                .expect("download helper must open the save dialog");
+            assert!(
+                fetch_pos < dialog_pos,
+                "the MIME-derived extension must be resolved before pick_save_path so the \
+                 approved path is written unchanged"
+            );
+            assert!(
+                !WINDOW_OPEN_OVERRIDE_SCRIPT.contains("path += ext"),
+                "the path must never be rewritten after save-dialog approval"
+            );
+        }
+    }
+
+    mod offline_snapshot_viewer {
+        use super::super::build_offline_snapshot_inject;
+
+        #[test]
+        fn renders_cached_snapshot_in_a_sandboxed_iframe() {
+            let script = build_offline_snapshot_inject(
+                "<!doctype html><html><head><title>x</title></head><body>hi</body></html>",
+                "Offline",
+            );
+            assert!(
+                script.contains("frame.setAttribute('sandbox', '')"),
+                "cached snapshots must render in a fully sandboxed iframe: they contain remote \
+                 HTML and must not execute scripts with local-origin IPC privileges"
+            );
+            assert!(
+                script.contains("frame.srcdoc = snapshot"),
+                "the snapshot must be assigned via srcdoc, not document.write"
+            );
+            assert!(
+                !script.contains("document.write"),
+                "document.write would execute snapshot scripts in the local loading page"
+            );
+            assert!(
+                script.contains("https://www.messenger.com/"),
+                "a <base> is needed so snapshot assets do not resolve against tauri://localhost"
+            );
+            assert!(
+                script.contains("Offline"),
+                "the offline banner text must still be included"
             );
         }
     }
@@ -9364,6 +9514,11 @@ mod tests {
                 UNREAD_OBSERVER_SCRIPT.contains("[Diag] === DOM Diagnostic End ==="),
                 "DOM diagnostic must have end marker"
             );
+            assert!(
+                !UNREAD_OBSERVER_SCRIPT.contains("save_dom_snapshot"),
+                "the automatic unread scan must not persist full-page HTML: it can contain \
+                 private conversations and previously survived logout/clear-data"
+            );
         }
 
         /// Thread/body mutation batches must use the same effective count as the
@@ -9507,6 +9662,174 @@ mod tests {
             assert!(
                 LOGOUT_CLEAR_SCRIPT.trim_end().ends_with(")();"),
                 "logout script IIFE must end with )();"
+            );
+        }
+    }
+
+    /// Tauri 2.11.1+ rejects IPC requests from remote origins unless the
+    /// invoked command is granted by a capability whose `remote.urls`
+    /// matches the page.  App commands must additionally be declared in
+    /// `build.rs`'s `AppManifest` so `allow-<command>` permissions exist.
+    ///
+    /// These tests keep the three lists in sync:
+    ///   `generate_handler!` (rust) ↔ build.rs app manifest ↔ capabilities.
+    mod app_command_acl {
+        use std::collections::BTreeSet;
+
+        const SOURCE: &str = include_str!("lib.rs");
+        const BUILD_RS: &str = include_str!("../build.rs");
+        const DEFAULT_CAPABILITY: &str = include_str!("../capabilities/default.json");
+        const REMOTE_CAPABILITY: &str = include_str!("../capabilities/remote-webview.json");
+
+        fn registered_commands() -> BTreeSet<String> {
+            let start = SOURCE
+                .find("generate_handler![")
+                .expect("invoke_handler with generate_handler! must exist");
+            let end = SOURCE[start..]
+                .find(']')
+                .map(|offset| start + offset)
+                .expect("generate_handler! list must terminate");
+            SOURCE[start..end]
+                .split("commands::")
+                .skip(1)
+                .filter_map(|chunk| {
+                    let name: String = chunk
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    (!name.is_empty()).then_some(name)
+                })
+                .collect()
+        }
+
+        fn manifest_commands() -> BTreeSet<String> {
+            let start = BUILD_RS
+                .find("let commands: &'static [&'static str] = &[")
+                .expect("build.rs must declare the app command manifest");
+            let end = BUILD_RS[start..]
+                .find("];")
+                .map(|offset| start + offset)
+                .expect("app command manifest list must terminate");
+            BUILD_RS[start..end]
+                .split('"')
+                .enumerate()
+                .filter(|(index, _)| index % 2 == 1)
+                .map(|(_, part)| part.to_owned())
+                .collect()
+        }
+
+        fn js_invoked_commands() -> BTreeSet<String> {
+            let mut commands = BTreeSet::new();
+            // Match both `core.invoke(…)` and the aliased `invoke(…)` form
+            // used by `openExternal` — otherwise a removed
+            // `allow-open-external` grant would leave this test green.
+            let needle = "invoke('";
+            let mut rest = SOURCE;
+            while let Some(start) = rest.find(needle) {
+                let tail = &rest[start + needle.len()..];
+                let name: String = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    commands.insert(name);
+                }
+                rest = tail;
+            }
+            commands
+        }
+
+        fn allow_permission(command: &str) -> String {
+            format!(
+                "\"allow-{}\"",
+                command.to_ascii_lowercase().replace('_', "-")
+            )
+        }
+
+        #[test]
+        fn every_registered_command_is_in_the_app_manifest() {
+            let registered = registered_commands();
+            let manifest = manifest_commands();
+            let missing: Vec<_> = registered.difference(&manifest).cloned().collect();
+            assert!(
+                missing.is_empty(),
+                "commands missing from build.rs AppManifest::commands: {missing:?} — \
+                 remote-origin IPC for these commands will be rejected by ACL"
+            );
+            let extra: Vec<_> = manifest.difference(&registered).cloned().collect();
+            assert!(
+                extra.is_empty(),
+                "build.rs lists commands that are not registered in invoke_handler: {extra:?}"
+            );
+        }
+
+        #[test]
+        fn every_registered_command_is_granted_locally() {
+            for command in registered_commands() {
+                assert!(
+                    DEFAULT_CAPABILITY.contains(&allow_permission(&command)),
+                    "capabilities/default.json must grant {} so local pages can invoke it",
+                    allow_permission(&command)
+                );
+            }
+        }
+
+        #[test]
+        fn every_js_invoked_command_is_granted_to_remote_pages() {
+            let commands = js_invoked_commands();
+            assert!(
+                commands.contains("open_external"),
+                "scanner must detect the aliased invoke('open_external') call in openExternal"
+            );
+            for command in commands {
+                assert!(
+                    REMOTE_CAPABILITY.contains(&allow_permission(&command)),
+                    "capabilities/remote-webview.json must grant {} — injected scripts run on \
+                     messenger.com and Tauri 2.11.1+ rejects remote IPC without it",
+                    allow_permission(&command)
+                );
+            }
+        }
+
+        #[test]
+        fn remote_capability_matches_messenger_and_facebook() {
+            for expected in [
+                "https://messenger.com",
+                "https://www.messenger.com",
+                "https://*.messenger.com",
+                "https://facebook.com",
+                "https://www.facebook.com",
+                "https://*.facebook.com",
+            ] {
+                assert!(
+                    REMOTE_CAPABILITY.contains(expected),
+                    "remote-webview.json must keep {expected} in remote.urls"
+                );
+            }
+        }
+
+        #[test]
+        fn remote_capability_does_not_grant_dom_snapshot() {
+            assert!(
+                !REMOTE_CAPABILITY.contains("\"allow-save-dom-snapshot\""),
+                "remote pages must not be able to persist full-page HTML, which can contain \
+                 private conversations"
+            );
+        }
+
+        #[test]
+        fn remote_capability_grants_scoped_opener_but_not_default() {
+            assert!(
+                REMOTE_CAPABILITY.contains("\"opener:allow-open-url\""),
+                "the opener plugin's _blank/ctrl-click handler needs allow-open-url remotely"
+            );
+            assert!(
+                REMOTE_CAPABILITY.contains("\"opener:allow-default-urls\""),
+                "the opener URL scope must allow http(s)/mailto/tel"
+            );
+            assert!(
+                !REMOTE_CAPABILITY.contains("\"opener:default\""),
+                "opener:default also grants reveal-item-in-dir; use the scoped grants instead"
             );
         }
     }
