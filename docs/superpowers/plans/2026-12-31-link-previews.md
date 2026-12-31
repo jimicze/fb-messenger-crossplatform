@@ -902,7 +902,7 @@ Run:
 cd src-tauri && cargo test services::link_preview::tests --lib
 ```
 
-Expected: PASS with 7 tests passing (0 failed).
+Expected: PASS with 8 tests passing (0 failed).
 
 - [ ] **Step 5: Commit the service**
 
@@ -1005,6 +1005,8 @@ Add this new nested test module inside `#[cfg(test)] mod tests`, before `mod app
             assert!(LINK_PREVIEW_SCRIPT.contains("'fbsbx.com'"));
             assert!(LINK_PREVIEW_SCRIPT.contains("window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke"));
             assert!(LINK_PREVIEW_SCRIPT.contains("invoke('fetch_link_preview', { url: url })"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("res.provider === 'fallback'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (!res || !res.title"));
         }
 
         #[test]
@@ -1302,7 +1304,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         if (typeof invoke !== 'function') return Promise.resolve(null);
         var started = Date.now();
         var pending = invoke('fetch_link_preview', { url: url }).then(function(res) {
-            if (!res || !res.title) throw new Error('empty preview');
+            if (!res || !res.title || res.provider === 'fallback') throw new Error('empty preview');
             var preview = {
                 url: res.url || url,
                 title: String(res.title),
