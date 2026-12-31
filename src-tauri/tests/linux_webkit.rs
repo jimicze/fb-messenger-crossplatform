@@ -37,6 +37,15 @@ fn linux_workarounds_replace_webkitgtk_file_chooser_with_all_files_fallback() {
         "Linux workaround must intercept WebKitGTK's run-file-chooser signal"
     );
     assert!(
+        LINUX_WEBKIT.contains("content_types_get_registered()"),
+        "MIME classification must check the host's registered content types (on Unix content_type_from_mime_type never returns NULL)"
+    );
+    assert!(
+        LINUX_WEBKIT
+            .contains("all_requested_mime_types_known(&canonical_mime_types, &registered_types)"),
+        "file chooser must classify requested MIME types against the registered types"
+    );
+    assert!(
         LINUX_WEBKIT.contains("patterns: vec![\"*\".to_string()]"),
         "file chooser filters must include an all-files (*) fallback"
     );

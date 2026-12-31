@@ -22,6 +22,8 @@
 //!    has an `*` (all files) filter; when a requested MIME type is unknown we
 //!    select the all-files filter first so files are never hidden by default.
 
+use std::collections::HashSet;
+
 /// One GTK file-chooser filter built from a page's `<input accept>` request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FileFilterSpec {
@@ -89,11 +91,46 @@ pub(crate) fn build_file_filters(
     }
 }
 
+/// Returns `true` when a normalized MIME type is registered in the supplied
+/// host MIME database (or is a `major/*` wildcard whose major type exists).
+///
+/// On Unix `g_content_type_from_mime_type()` returns a string even for
+/// unregistered MIME types, so callers must check against the registered type
+/// list (`g_content_types_get_registered()` on Linux) rather than testing
+/// `g_content_type_from_mime_type().is_some()`.
+pub(crate) fn is_mime_type_known(mime: &str, registered_types: &HashSet<String>) -> bool {
+    let mime = mime.trim().to_ascii_lowercase();
+    if let Some(major) = mime.strip_suffix("/*") {
+        if major.is_empty() {
+            return false;
+        }
+        let prefix = format!("{major}/");
+        return registered_types
+            .iter()
+            .any(|known| known.starts_with(&prefix));
+    }
+    registered_types.contains(&mime)
+}
+
+/// Classifies all non-wildcard-all MIME types from an `accept` list against
+/// the host MIME database. Returns `true` for an empty / `*/*` list (no
+/// filtering requested).
+pub(crate) fn all_requested_mime_types_known(
+    mime_types: &[String],
+    registered_types: &HashSet<String>,
+) -> bool {
+    let normalized = normalize_mime_types(mime_types);
+    normalized
+        .iter()
+        .all(|mime| is_mime_type_known(mime, registered_types))
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::build_file_filters;
+    use super::{all_requested_mime_types_known, build_file_filters};
     use gtk::prelude::*;
     use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::rc::Rc;
     use webkit2gtk::{
         CookieAcceptPolicy, CookieManagerExt, FileChooserRequestExt, WebView, WebViewExt,
@@ -137,16 +174,29 @@ mod platform {
         }
     }
 
-    /// Returns `true` when GTK should be able to match a file for this MIME
-    /// type. Top-level wildcards like `image/*` are supported by
-    /// `GtkFileFilter`; exact types are looked up in the host MIME database.
-    fn mime_type_known(mime: &str) -> bool {
-        if let Some((major, subtype)) = mime.split_once('/') {
-            if subtype == "*" {
-                return !major.is_empty();
-            }
+    /// Returns the host's registered MIME types (shared-mime-info on Linux).
+    ///
+    /// `g_content_type_from_mime_type()` cannot be used for membership because
+    /// on Unix it always returns a string (the unaliased input, even when the
+    /// type is not registered). `g_content_types_get_registered()` enumerates
+    /// the installed MIME definitions instead.
+    fn registered_content_types() -> HashSet<String> {
+        gtk::gio::content_types_get_registered()
+            .iter()
+            .map(|content_type| content_type.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// Canonicalizes a MIME type through GLib alias resolution so aliases like
+    /// `image/jpg` match their registered canonical type `image/jpeg`.
+    fn canonical_mime_type(mime: &str) -> String {
+        let trimmed = mime.trim().to_ascii_lowercase();
+        if trimmed.contains('*') {
+            return trimmed;
         }
-        gtk::gio::content_type_from_mime_type(mime).is_some()
+        gtk::gio::content_type_from_mime_type(&trimmed)
+            .map(|canonical| canonical.to_string().to_ascii_lowercase())
+            .unwrap_or(trimmed)
     }
 
     /// Replaces WebKitGTK's file chooser with one that always offers an
@@ -159,11 +209,13 @@ mod platform {
                 .iter()
                 .map(|mime| mime.to_string())
                 .collect();
-            let all_requested_known = mime_types
+            let canonical_mime_types: Vec<String> = mime_types
                 .iter()
-                .map(|mime| mime.trim().to_ascii_lowercase())
-                .filter(|mime| !mime.is_empty())
-                .all(|mime| mime_type_known(&mime));
+                .map(|mime| canonical_mime_type(mime))
+                .collect();
+            let registered_types = registered_content_types();
+            let all_requested_known =
+                all_requested_mime_types_known(&canonical_mime_types, &registered_types);
             let filters = build_file_filters(&mime_types, all_requested_known);
 
             // No meaningful accept filter (empty / */*): keep WebKitGTK's
@@ -254,8 +306,13 @@ pub(crate) use platform::configure_webview;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     fn mimes(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    fn registered(values: &[&str]) -> HashSet<String> {
         values.iter().map(|value| (*value).to_string()).collect()
     }
 
@@ -295,5 +352,53 @@ mod tests {
         assert_eq!(filters[0].patterns, vec!["*"]);
         assert_eq!(filters[1].name, SUPPORTED_FILES_FILTER_NAME);
         assert_eq!(filters[1].mime_types, vec!["application/x-unknown-type"]);
+    }
+
+    #[test]
+    fn classifier_treats_registered_and_known_wildcard_types_as_known() {
+        let registered = registered(&["image/jpeg", "image/png", "video/mp4"]);
+        assert!(is_mime_type_known("image/jpeg", &registered));
+        assert!(is_mime_type_known(" IMAGE/PNG ", &registered));
+        assert!(is_mime_type_known("image/*", &registered));
+        assert!(all_requested_mime_types_known(
+            &mimes(&["image/jpeg", "video/mp4"]),
+            &registered
+        ));
+        assert!(all_requested_mime_types_known(
+            &mimes(&["image/*"]),
+            &registered
+        ));
+        assert!(all_requested_mime_types_known(
+            &mimes(&["*/*"]),
+            &registered
+        ));
+        assert!(all_requested_mime_types_known(&[], &registered));
+    }
+
+    #[test]
+    fn classifier_rejects_unregistered_types_and_unknown_majors() {
+        let registered = registered(&["image/jpeg", "image/png", "video/mp4"]);
+        assert!(!is_mime_type_known(
+            "application/x-unknown-type",
+            &registered
+        ));
+        assert!(!is_mime_type_known("image/webp", &registered));
+        assert!(!is_mime_type_known("application/*", &registered));
+        assert!(!is_mime_type_known("*/jpeg", &registered));
+        assert!(!all_requested_mime_types_known(
+            &mimes(&["image/jpeg", "application/x-unknown-type"]),
+            &registered
+        ));
+    }
+
+    #[test]
+    fn classifier_unknown_type_together_with_builder_puts_all_files_first() {
+        let registered = registered(&["image/jpeg"]);
+        let requested = mimes(&["image/jpeg", "application/x-unknown-type"]);
+        let all_known = all_requested_mime_types_known(&requested, &registered);
+        assert!(!all_known);
+        let filters = build_file_filters(&requested, all_known);
+        assert_eq!(filters[0].name, ALL_FILES_FILTER_NAME);
+        assert_eq!(filters[0].patterns, vec!["*"]);
     }
 }
