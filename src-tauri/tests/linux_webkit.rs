@@ -50,8 +50,12 @@ fn linux_workarounds_replace_webkitgtk_file_chooser_with_all_files_fallback() {
         "file chooser filters must include an all-files (*) fallback"
     );
     assert!(
-        LINUX_WEBKIT.contains("request.select_files(&refs)"),
+        LINUX_WEBKIT.contains("webkit_file_chooser_request_select_files"),
         "chosen paths must be handed back to the WebKit file chooser request"
+    );
+    assert!(
+        LINUX_WEBKIT.contains("path.as_os_str().as_bytes()"),
+        "native filename bytes must be preserved for non-UTF-8 Linux paths"
     );
     assert!(
         LINUX_WEBKIT.contains("request.cancel()"),

@@ -131,7 +131,10 @@ mod platform {
     use gtk::prelude::*;
     use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     use std::rc::Rc;
+    use webkit2gtk::glib::translate::ToGlibPtr;
     use webkit2gtk::{
         CookieAcceptPolicy, CookieManagerExt, FileChooserRequestExt, WebView, WebViewExt,
         WebsiteDataManagerExt,
@@ -274,21 +277,42 @@ mod platform {
             let held = Rc::new(RefCell::new(Some(dialog.clone())));
             let request = request.clone();
             dialog.connect_response(move |dialog, response| {
-                let files: Vec<String> = if response == gtk::ResponseType::Accept {
-                    dialog
-                        .filenames()
-                        .iter()
-                        .filter_map(|path| path.to_str().map(str::to_owned))
-                        .collect()
+                let paths: Vec<std::path::PathBuf> = if response == gtk::ResponseType::Accept {
+                    dialog.filenames()
                 } else {
                     Vec::new()
                 };
 
-                if files.is_empty() {
+                if paths.is_empty() {
                     request.cancel();
                 } else {
-                    let refs: Vec<&str> = files.iter().map(String::as_str).collect();
-                    request.select_files(&refs);
+                    // Linux paths are arbitrary bytes, not necessarily UTF-8.
+                    // The safe `select_files(&[&str])` wrapper would require
+                    // UTF-8 and drop/garbled non-UTF-8 filenames; pass native
+                    // filename bytes to WebKit's C API exactly like
+                    // WebKitGTK's own file chooser does (g_file_get_path()).
+                    let native_paths: Vec<CString> = paths
+                        .iter()
+                        .map(|path| CString::new(path.as_os_str().as_bytes()))
+                        .collect::<Result<Vec<_>, _>>()
+                        .unwrap_or_default();
+                    if native_paths.is_empty() {
+                        request.cancel();
+                    } else {
+                        let mut ptrs: Vec<*const std::ffi::c_char> =
+                            native_paths.iter().map(|path| path.as_ptr()).collect();
+                        ptrs.push(std::ptr::null());
+                        let raw_request = ToGlibPtr::<
+                                *mut webkit2gtk::ffi::WebKitFileChooserRequest,
+                            >::to_glib_none(&request)
+                            .0;
+                        unsafe {
+                            webkit2gtk::ffi::webkit_file_chooser_request_select_files(
+                                raw_request,
+                                ptrs.as_ptr(),
+                            );
+                        }
+                    }
                 }
 
                 dialog.destroy();
