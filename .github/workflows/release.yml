@@ -713,6 +713,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
       - name: Update Homebrew Cask
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -745,10 +748,10 @@ jobs:
           git clone "https://x-access-token:${HOMEBREW_TAP_PAT}@github.com/jimicze/homebrew-tap.git"
           cd homebrew-tap
 
-          sed -i "s/version \"[^\"]*\"/version \"${VERSION}\"/" Casks/messenger-x.rb
-          # Match only the sha256 lines (indented with spaces), not the arch line
-          sed -i "s/^         arm:   \"[^\"]*\"/         arm:   \"${ARM_SHA}\"/"   Casks/messenger-x.rb
-          sed -i "s/^         intel: \"[^\"]*\"/         intel: \"${X64_SHA}\"/"   Casks/messenger-x.rb
+          # Patch version + both checksum lines with a tested script. The old
+          # sed pattern expected a standalone "         arm:" line, but the cask
+          # has inline 'sha256 arm: "..."', so ARM checksums were never updated.
+          node "$GITHUB_WORKSPACE/scripts/update-homebrew-cask.mjs" Casks/messenger-x.rb "$VERSION" "$ARM_SHA" "$X64_SHA"
 
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
