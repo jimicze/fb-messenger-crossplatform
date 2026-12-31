@@ -3120,7 +3120,9 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
                     if (!isFallbackAttachment(hiddenAnchors[d], url)) restoreFallback(hiddenAnchors[d]);
                 }
                 var fallbackAnchors = findFallbackAttachments(article, url);
-                for (var f = 0; f < fallbackAnchors.length; f++) hideFallback(fallbackAnchors[f]);
+                for (var f = 0; f < fallbackAnchors.length; f++) {
+                    if (fallbackAnchors[f].getAttribute('data-mx-lp-hidden') === '1') hideFallback(fallbackAnchors[f]);
+                }
                 return;
             }
             if (hasCard(article, url)) {
@@ -10294,6 +10296,14 @@ mod tests {
                 "if (!isFallbackAttachment(hiddenAnchors[d], url)) restoreFallback(hiddenAnchors[d]);"
             ));
             assert!(!LINK_PREVIEW_SCRIPT.contains("restorable"));
+            // Only re-hide remnants of a card we injected (already marked
+            // hidden); never hide a visible native fallback we did not hide.
+            assert!(!LINK_PREVIEW_SCRIPT.contains(
+                "for (var f = 0; f < fallbackAnchors.length; f++) hideFallback(fallbackAnchors[f]);"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "if (fallbackAnchors[f].getAttribute('data-mx-lp-hidden') === '1') hideFallback(fallbackAnchors[f]);"
+            ));
             assert!(LINK_PREVIEW_SCRIPT.contains("hideFallback(fallbackAnchors[f]);"));
             assert!(
                 LINK_PREVIEW_SCRIPT.contains("if (hasNativeRichPreview(article, urlStr)) return;")
