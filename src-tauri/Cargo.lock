@@ -2372,7 +2372,6 @@ dependencies = [
  "block2",
  "chrono",
  "dirs 5.0.1",
- "gtk",
  "log",
  "objc2",
  "objc2-foundation",
@@ -2391,7 +2390,6 @@ dependencies = [
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
  "url",
- "webkit2gtk",
 ]
 
 [[package]]
