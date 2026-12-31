@@ -5,6 +5,8 @@
 //! and wires up the IPC invoke-handler.
 
 mod commands;
+#[cfg(any(target_os = "linux", test))]
+mod linux_webkit;
 mod services;
 
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
@@ -6862,6 +6864,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .build()?;
+
+    // Linux/WebKitGTK platform fixes: allow third-party cookies (Messenger's
+    // E2EE `fbsbx.com` iframe GIF picker requires them) and replace the
+    // MIME-only file chooser with one that always offers an "All files" filter.
+    #[cfg(target_os = "linux")]
+    linux_webkit::configure_webview(&webview);
 
     log::info!(
         "[MessengerX][Boot] webview window built (online={is_online}, t={}ms)",
