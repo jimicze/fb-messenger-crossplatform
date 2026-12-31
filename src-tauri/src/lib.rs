@@ -2683,6 +2683,358 @@ pub(crate) const CALL_BUTTON_UNLOCK_SCRIPT: &str = r#"(function() {
 })();
 "#;
 
+/// Enriches external links in rendered messages when Messenger has no rich
+/// preview (E2EE XMA fallback domain-only attachment or plain text links).
+///
+/// The script only observes `[role="article"]` message nodes, waits briefly
+/// for native previews to settle, invokes the Rust `fetch_link_preview`
+/// command (which bypasses browser CORS with strict SSRF limits), and injects
+/// a clickable card. All network-supplied strings are inserted with
+/// textContent/setAttribute — never innerHTML.
+const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
+    var SELECTOR_ARTICLE = '[role="article"]';
+    var SELECTOR_CARD = '[data-mx-link-preview]';
+    var SELECTOR_ATTACHMENT = 'a[aria-label^="Open attachment"]';
+    var MAX_PREVIEWS_PER_MESSAGE = 3;
+    var SETTLE_MS = 1000;
+    var FAIL_TTL_MS = 5 * 60 * 1000;
+    var SUCCESS_TTL_MS = 30 * 60 * 1000;
+    var MAX_CACHE_ENTRIES = 200;
+    var INTERNAL_HOSTS = [
+        'messenger.com', 'facebook.com', 'fbcdn.net', 'fbsbx.com',
+        'fb.com', 'meta.com', 'instagram.com'
+    ];
+    var previewCache = new Map();
+    var inflight = new Map();
+    var articleSeenAt = new WeakMap();
+    var scanTimer = null;
+
+    function log(msg) {
+        try {
+            window.__TAURI__.core.invoke('js_log', { message: '[LinkPreview] ' + msg })
+                .catch(function() {});
+        } catch(_) {}
+    }
+
+    function safeHost(url) {
+        try { return new URL(url).hostname; } catch(_) { return '?'; }
+    }
+
+    function isInternalHost(host) {
+        var h = String(host || '').toLowerCase();
+        for (var i = 0; i < INTERNAL_HOSTS.length; i++) {
+            var d = INTERNAL_HOSTS[i];
+            if (h === d || h.slice(-(d.length + 1)) === '.' + d) return true;
+        }
+        return false;
+    }
+
+    function resolveExternalUrl(href, base) {
+        if (!href) return null;
+        var parsed;
+        try { parsed = new URL(href, base || location.href); } catch(_) { return null; }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+        var host = parsed.hostname.toLowerCase();
+        if ((host === 'l.facebook.com' || host === 'l.messenger.com') && parsed.pathname === '/l.php') {
+            var real = parsed.searchParams.get('u');
+            if (!real) return null;
+            try { parsed = new URL(real); } catch(_) { return null; }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+            host = parsed.hostname.toLowerCase();
+        }
+        if (isInternalHost(host)) return null;
+        return parsed;
+    }
+
+    function isAttachmentAnchor(anchor) {
+        return String(anchor.getAttribute('aria-label') || '').indexOf('Open attachment') === 0;
+    }
+
+    function isFallbackAttachment(anchor, urlStr) {
+        if (!anchor) return false;
+        if (anchor.querySelector('img, video')) return false;
+        var anchorUrl = resolveExternalUrl(anchor.getAttribute('href') || '');
+        if (!anchorUrl || anchorUrl.href !== urlStr) return false;
+        var text = String(anchor.innerText || anchor.textContent || '')
+            .replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!text) return true;
+        var host = safeHost(urlStr).toLowerCase();
+        var bare = host.replace(/^www\./, '');
+        var candidates = [
+            host, bare, 'www.' + bare, urlStr.toLowerCase(),
+            urlStr.replace(/^https?:\/\//i, '').replace(/\/$/, '').toLowerCase()
+        ];
+        return candidates.indexOf(text) >= 0;
+    }
+
+    function findAttachment(article, urlStr) {
+        var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr) return a;
+        }
+        return null;
+    }
+
+    function findPlainLinks(article, urlStr) {
+        var out = [];
+        var links = article.querySelectorAll('a[href]');
+        for (var i = 0; i < links.length; i++) {
+            var a = links[i];
+            if (a.closest(SELECTOR_CARD) || isAttachmentAnchor(a)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr) out.push(a);
+        }
+        return out;
+    }
+
+    function hasCard(article, urlStr) {
+        var cards = article.querySelectorAll(SELECTOR_CARD);
+        for (var i = 0; i < cards.length; i++) {
+            if (cards[i].getAttribute('data-mx-link-preview') === urlStr) return true;
+        }
+        return false;
+    }
+
+    function findBubble(article, target) {
+        var el = target.parentElement;
+        var best = target.parentElement || article;
+        while (el && el !== article) {
+            try {
+                var cs = getComputedStyle(el);
+                var bg = cs.backgroundColor || '';
+                var hasBg = bg && bg !== 'transparent' && !/rgba\(0, 0, 0, 0\)/.test(bg);
+                var radius = parseFloat(cs.borderTopLeftRadius) || 0;
+                if (hasBg || radius > 0) best = el;
+            } catch(_) {}
+            el = el.parentElement;
+        }
+        return best && best !== article ? best : (target.parentElement || article);
+    }
+
+    function ensureStyle() {
+        if (document.getElementById('mx-link-preview-style')) return;
+        var style = document.createElement('style');
+        style.id = 'mx-link-preview-style';
+        style.textContent = [
+            '.mx-link-preview{display:flex!important;gap:10px;align-items:stretch;margin-top:8px;padding:8px;border-radius:10px;background:rgba(128,128,128,.14);color:inherit;text-decoration:none;max-width:100%;box-sizing:border-box;overflow:hidden;font-family:inherit;}',
+            '.mx-link-preview:hover{background:rgba(128,128,128,.22);}',
+            '.mx-link-preview__img{width:96px;height:72px;object-fit:cover;border-radius:6px;flex:0 0 auto;background:rgba(128,128,128,.2);}',
+            '.mx-link-preview__body{min-width:0;display:flex;flex-direction:column;justify-content:center;gap:2px;}',
+            '.mx-link-preview__title{font-size:13px;font-weight:600;line-height:1.25;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word;}',
+            '.mx-link-preview__domain{font-size:11px;opacity:.7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+            '.mx-link-preview__desc{font-size:12px;opacity:.8;line-height:1.25;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;}'
+        ].join('');
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function createCard(preview) {
+        ensureStyle();
+        var link = document.createElement('a');
+        link.className = 'mx-link-preview';
+        link.href = preview.url;
+        link.target = '_blank';
+        link.rel = 'noreferrer noopener nofollow';
+        link.setAttribute('data-mx-link-preview', preview.url);
+        link.setAttribute('aria-label', 'Link preview: ' + (preview.title || safeHost(preview.url)));
+        if (preview.imageDataUrl && /^data:image\/(jpeg|png|webp);base64,/i.test(preview.imageDataUrl)) {
+            var img = document.createElement('img');
+            img.className = 'mx-link-preview__img';
+            img.src = preview.imageDataUrl;
+            img.alt = '';
+            img.loading = 'lazy';
+            img.referrerPolicy = 'no-referrer';
+            link.appendChild(img);
+        }
+        var body = document.createElement('span');
+        body.className = 'mx-link-preview__body';
+        var title = document.createElement('span');
+        title.className = 'mx-link-preview__title';
+        title.textContent = preview.title || safeHost(preview.url);
+        body.appendChild(title);
+        var domain = document.createElement('span');
+        domain.className = 'mx-link-preview__domain';
+        domain.textContent = safeHost(preview.url).replace(/^www\./, '');
+        body.appendChild(domain);
+        if (preview.description) {
+            var desc = document.createElement('span');
+            desc.className = 'mx-link-preview__desc';
+            desc.textContent = preview.description;
+            body.appendChild(desc);
+        }
+        link.appendChild(body);
+        return link;
+    }
+
+    function injectPreview(article, urlStr, preview) {
+        if (!article.isConnected || hasCard(article, urlStr)) return;
+        if (article.querySelectorAll(SELECTOR_CARD).length >= MAX_PREVIEWS_PER_MESSAGE) return;
+        var att = findAttachment(article, urlStr);
+        var plainLinks = findPlainLinks(article, urlStr);
+        var fallback = att && isFallbackAttachment(att, urlStr) ? att : null;
+        if (att && !fallback) return;
+        if (!fallback && plainLinks.length === 0) return;
+        var card = createCard(preview);
+        if (fallback && fallback.parentElement) {
+            fallback.parentElement.insertBefore(card, fallback);
+            fallback.style.display = 'none';
+            fallback.setAttribute('data-mx-lp-hidden', '1');
+        } else {
+            var bubble = findBubble(article, plainLinks[0]);
+            bubble.appendChild(card);
+        }
+        log('card injected host=' + safeHost(urlStr) + ' provider=' + (preview.provider || '?'));
+    }
+
+    function cacheSet(url, entry) {
+        if (previewCache.size >= MAX_CACHE_ENTRIES && !previewCache.has(url)) {
+            var first = previewCache.keys().next().value;
+            if (first !== undefined) previewCache.delete(first);
+        }
+        previewCache.set(url, entry);
+    }
+
+    function cachedPreview(url) {
+        var entry = previewCache.get(url);
+        if (!entry) return undefined;
+        if (entry.status === 'loaded') {
+            if (Date.now() - entry.at > SUCCESS_TTL_MS) {
+                previewCache.delete(url);
+                return undefined;
+            }
+            return entry.preview;
+        }
+        if (entry.status === 'failed') {
+            if (Date.now() > entry.until) {
+                previewCache.delete(url);
+                return undefined;
+            }
+            return null;
+        }
+        return undefined;
+    }
+
+    function fetchPreview(url) {
+        var cached = cachedPreview(url);
+        if (cached !== undefined) return Promise.resolve(cached);
+        if (inflight.has(url)) return inflight.get(url);
+        var invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+        if (typeof invoke !== 'function') return Promise.resolve(null);
+        var started = Date.now();
+        var pending = invoke('fetch_link_preview', { url: url }).then(function(res) {
+            if (!res || !res.title || res.provider === 'fallback') throw new Error('empty preview');
+            var preview = {
+                url: res.url || url,
+                title: String(res.title),
+                description: res.description ? String(res.description) : '',
+                siteName: res.siteName ? String(res.siteName) : '',
+                imageDataUrl: res.imageDataUrl ? String(res.imageDataUrl) : '',
+                provider: res.provider ? String(res.provider) : ''
+            };
+            cacheSet(url, { status: 'loaded', preview: preview, at: Date.now() });
+            log('loaded host=' + safeHost(url) + ' provider=' + preview.provider + ' ms=' + (Date.now() - started) + ' img=' + (preview.imageDataUrl ? 1 : 0));
+            return preview;
+        }).catch(function() {
+            cacheSet(url, { status: 'failed', until: Date.now() + FAIL_TTL_MS });
+            log('failed host=' + safeHost(url));
+            return null;
+        }).then(function(res) {
+            inflight.delete(url);
+            scheduleScan(0);
+            return res;
+        });
+        inflight.set(url, pending);
+        return pending;
+    }
+
+    function scanArticle(article) {
+        if (!article || article.nodeType !== 1 || !article.isConnected) return;
+        var now = Date.now();
+        var seenAt = articleSeenAt.get(article);
+        if (seenAt === undefined) {
+            articleSeenAt.set(article, now);
+            scheduleScan(SETTLE_MS + 50);
+            return;
+        }
+        if (now - seenAt < SETTLE_MS) {
+            scheduleScan(SETTLE_MS - (now - seenAt) + 20);
+            return;
+        }
+        var candidates = Object.create(null);
+        var anchors = article.querySelectorAll('a[href]');
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD) || isAttachmentAnchor(a)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u) candidates[u.href] = true;
+        }
+        var atts = article.querySelectorAll(SELECTOR_ATTACHMENT);
+        for (var j = 0; j < atts.length; j++) {
+            var att = atts[j];
+            if (att.closest(SELECTOR_CARD)) continue;
+            var au = resolveExternalUrl(att.getAttribute('href') || '');
+            if (au && isFallbackAttachment(att, au.href)) candidates[au.href] = true;
+        }
+        Object.keys(candidates).forEach(function(url) {
+            if (hasCard(article, url)) return;
+            var att = findAttachment(article, url);
+            if (att && !isFallbackAttachment(att, url)) return;
+            var links = findPlainLinks(article, url);
+            if (!att && links.length === 0) return;
+            var cached = cachedPreview(url);
+            if (cached && typeof cached === 'object') {
+                injectPreview(article, url, cached);
+                return;
+            }
+            if (cached === null) return;
+            fetchPreview(url);
+        });
+    }
+
+    function scanAll() {
+        scanTimer = null;
+        try {
+            var articles = document.querySelectorAll(SELECTOR_ARTICLE);
+            for (var i = 0; i < articles.length; i++) scanArticle(articles[i]);
+        } catch(e) {
+            log('scan error ' + String(e).slice(0, 120));
+        }
+    }
+
+    function scheduleScan(delay) {
+        if (scanTimer !== null) return;
+        scanTimer = setTimeout(scanAll, typeof delay === 'number' ? delay : 300);
+    }
+
+    function startObserver() {
+        try {
+            var obs = new MutationObserver(function(muts) {
+                for (var i = 0; i < muts.length; i++) {
+                    var m = muts[i];
+                    if (m.type === 'childList' && (m.addedNodes.length || m.removedNodes.length)) {
+                        scheduleScan(250);
+                        return;
+                    }
+                }
+            });
+            obs.observe(document.documentElement || document, { childList: true, subtree: true });
+        } catch(e) {
+            log('observer install failed');
+        }
+        scheduleScan(250);
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', startObserver);
+    } else {
+        startObserver();
+    }
+    window.addEventListener('popstate', function() { scheduleScan(250); });
+})();
+"#;
+
 /// Overrides `window.open()` to intercept external links that Messenger opens
 /// in a new tab/window.  Messenger is a React SPA that calls `window.open()`
 /// for external URLs rather than navigating the main frame, so the Tauri
@@ -5855,7 +6207,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .initialization_script(&appearance_script)
         .initialization_script(CALL_COMPAT_SCRIPT)
         .initialization_script(CALL_BUTTON_UNLOCK_SCRIPT)
-        .initialization_script(WINDOW_OPEN_OVERRIDE_SCRIPT);
+        .initialization_script(WINDOW_OPEN_OVERRIDE_SCRIPT)
+        .initialization_script(LINK_PREVIEW_SCRIPT);
 
     // On Linux, inject the Visibility API shim so that Rust can push the real
     // focus state and Messenger correctly fires desktop notifications when the
@@ -8399,7 +8752,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     log::info!(
         "[MessengerX][Boot] setup_app complete (t={}ms) scripts=\"{}\" zoom={} appearance={:?} online={}",
         setup_started.elapsed().as_millis(),
-        "notif,unread,diag,audio,mediaErr,mediaLoad,dragDrop,gifDebug,consoleErr,network,websocket,perf,offline,zoom,scroll,appearance,call,callUnlock,windowOpen",
+        "notif,unread,diag,audio,mediaErr,mediaLoad,dragDrop,gifDebug,consoleErr,network,websocket,perf,offline,zoom,scroll,appearance,call,callUnlock,windowOpen,linkPreview",
         zoom_level,
         settings.appearance,
         is_online
@@ -8501,9 +8854,10 @@ mod tests {
         use super::super::{
             AUDIO_HOOK_SCRIPT, CALL_BUTTON_UNLOCK_SCRIPT, CALL_COMPAT_SCRIPT,
             CONSOLE_ERROR_LOGGER_SCRIPT, DIAGNOSTIC_TELEMETRY_SCRIPT, DRAG_DROP_LOGGER_SCRIPT,
-            GIF_DEBUG_SCRIPT, MEDIA_ERROR_LOGGER_SCRIPT, MEDIA_LOAD_LOGGER_SCRIPT,
-            NETWORK_LOGGER_SCRIPT, NOTIFICATION_OVERRIDE_SCRIPT, PERFORMANCE_LOGGER_SCRIPT,
-            UNREAD_OBSERVER_SCRIPT, WEBSOCKET_LOGGER_SCRIPT, WINDOW_OPEN_OVERRIDE_SCRIPT,
+            GIF_DEBUG_SCRIPT, LINK_PREVIEW_SCRIPT, MEDIA_ERROR_LOGGER_SCRIPT,
+            MEDIA_LOAD_LOGGER_SCRIPT, NETWORK_LOGGER_SCRIPT, NOTIFICATION_OVERRIDE_SCRIPT,
+            PERFORMANCE_LOGGER_SCRIPT, UNREAD_OBSERVER_SCRIPT, WEBSOCKET_LOGGER_SCRIPT,
+            WINDOW_OPEN_OVERRIDE_SCRIPT,
         };
 
         // Linux-only script; gated import to keep macOS/Windows test builds warning-free.
@@ -8541,6 +8895,7 @@ mod tests {
                 ("call-compat", CALL_COMPAT_SCRIPT),
                 ("call-unlock", CALL_BUTTON_UNLOCK_SCRIPT),
                 ("window-open", WINDOW_OPEN_OVERRIDE_SCRIPT),
+                ("link-preview", LINK_PREVIEW_SCRIPT),
                 ("diagnostic", DIAGNOSTIC_TELEMETRY_SCRIPT),
                 ("audio", AUDIO_HOOK_SCRIPT),
                 ("media-error", MEDIA_ERROR_LOGGER_SCRIPT),
@@ -9672,6 +10027,71 @@ mod tests {
                 LOGOUT_CLEAR_SCRIPT.trim_end().ends_with(")();"),
                 "logout script IIFE must end with )();"
             );
+        }
+    }
+
+    mod link_preview_script {
+        use super::super::LINK_PREVIEW_SCRIPT;
+
+        #[test]
+        fn scopes_to_message_articles_and_ignores_internal_hosts() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("var SELECTOR_ARTICLE = '[role=\"article\"]';"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("var SELECTOR_ATTACHMENT = 'a[aria-label^=\"Open attachment\"]';"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("'messenger.com'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("'facebook.com'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("'fbcdn.net'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("'fbsbx.com'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains("invoke('fetch_link_preview', { url: url })"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("res.provider === 'fallback'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (!res || !res.title"));
+        }
+
+        #[test]
+        fn detects_fallback_attachments_and_skips_rich_previews() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("function isFallbackAttachment(anchor, urlStr)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("anchor.querySelector('img, video')"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("if (att && !isFallbackAttachment(att, url)) return;")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("fallback.style.display = 'none';"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("fallback.setAttribute('data-mx-lp-hidden', '1');")
+            );
+        }
+
+        #[test]
+        fn injects_idempotent_cards_with_safe_rendering() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("var SELECTOR_CARD = '[data-mx-link-preview]';"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("link.setAttribute('data-mx-link-preview', preview.url);"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("/^data:image\\/(jpeg|png|webp);base64,/i.test(preview.imageDataUrl)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("title.textContent = preview.title || safeHost(preview.url);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("desc.textContent = preview.description;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("MAX_PREVIEWS_PER_MESSAGE = 3"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("SETTLE_MS = 1000"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("innerHTML = preview"));
+        }
+
+        #[test]
+        fn shields_clicks_from_dom_traversal_and_reuses_cache() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("target = '_blank'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("rel = 'noreferrer noopener nofollow'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("SUCCESS_TTL_MS = 30 * 60 * 1000"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("FAIL_TTL_MS = 5 * 60 * 1000"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("inflight.has(url)"));
+        }
+
+        #[test]
+        fn script_is_wired_into_main_window_and_log_summary() {
+            const SOURCE: &str = include_str!("lib.rs");
+            assert!(SOURCE.contains(".initialization_script(LINK_PREVIEW_SCRIPT)"));
+            assert!(SOURCE.contains("windowOpen,linkPreview"));
         }
     }
 
