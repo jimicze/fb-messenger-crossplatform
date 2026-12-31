@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod cache;
+pub mod link_preview;
 pub mod locale;
 pub mod network;
 pub mod notification;
