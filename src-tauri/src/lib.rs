@@ -2700,14 +2700,18 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     var FAIL_TTL_MS = 5 * 60 * 1000;
     var SUCCESS_TTL_MS = 30 * 60 * 1000;
     var MAX_CACHE_ENTRIES = 200;
+    var SCAN_DEBOUNCE_MS = 600;
     var INTERNAL_HOSTS = [
         'messenger.com', 'facebook.com', 'fbcdn.net', 'fbsbx.com',
         'fb.com', 'meta.com', 'instagram.com'
     ];
     var previewCache = new Map();
     var inflight = new Map();
-    var articleSeenAt = new WeakMap();
+    var articleSettled = new WeakMap();
+    var articlePending = new WeakMap();
     var scanTimer = null;
+    var scanTimerAt = 0;
+    var initialScanLogged = false;
 
     function log(msg) {
         try {
@@ -2755,7 +2759,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         if (anchor.querySelector('img, video')) return false;
         var anchorUrl = resolveExternalUrl(anchor.getAttribute('href') || '');
         if (!anchorUrl || anchorUrl.href !== urlStr) return false;
-        var text = String(anchor.innerText || anchor.textContent || '')
+        var text = String(anchor.textContent || '')
             .replace(/\s+/g, ' ').trim().toLowerCase();
         if (!text) return true;
         var host = safeHost(urlStr).toLowerCase();
@@ -2778,6 +2782,42 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         return null;
     }
 
+    function findFallbackAttachments(article, urlStr) {
+        var out = [];
+        var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr && isFallbackAttachment(a, urlStr)) out.push(a);
+        }
+        return out;
+    }
+
+    function hasNativeRichPreview(article, urlStr) {
+        var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr && !isFallbackAttachment(a, urlStr)) return true;
+        }
+        return false;
+    }
+
+    function findHiddenAttachments(article, urlStr) {
+        var out = [];
+        var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD)) continue;
+            if (a.getAttribute('data-mx-lp-hidden') !== '1') continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr) out.push(a);
+        }
+        return out;
+    }
+
     function findPlainLinks(article, urlStr) {
         var out = [];
         var links = article.querySelectorAll('a[href]');
@@ -2798,20 +2838,43 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         return false;
     }
 
+    function removeCardsFor(article, urlStr) {
+        var cards = article.querySelectorAll(SELECTOR_CARD);
+        for (var i = 0; i < cards.length; i++) {
+            var card = cards[i];
+            if (card.getAttribute('data-mx-link-preview') === urlStr && card.parentElement) {
+                card.parentElement.removeChild(card);
+            }
+        }
+    }
+
+    function hideFallback(fallback) {
+        if (!fallback) return;
+        fallback.style.display = 'none';
+        if (fallback.getAttribute('data-mx-lp-hidden') !== '1') {
+            fallback.setAttribute('data-mx-lp-hidden', '1');
+        }
+    }
+
+    function restoreFallback(fallback) {
+        if (!fallback) return;
+        fallback.removeAttribute('data-mx-lp-hidden');
+        fallback.style.display = '';
+    }
+
     function findBubble(article, target) {
         var el = target.parentElement;
-        var best = target.parentElement || article;
         while (el && el !== article) {
             try {
                 var cs = getComputedStyle(el);
                 var bg = cs.backgroundColor || '';
                 var hasBg = bg && bg !== 'transparent' && !/rgba\(0, 0, 0, 0\)/.test(bg);
                 var radius = parseFloat(cs.borderTopLeftRadius) || 0;
-                if (hasBg || radius > 0) best = el;
+                if (hasBg || radius > 0) return el;
             } catch(_) {}
             el = el.parentElement;
         }
-        return best && best !== article ? best : (target.parentElement || article);
+        return target.parentElement || article;
     }
 
     function ensureStyle() {
@@ -2819,6 +2882,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         var style = document.createElement('style');
         style.id = 'mx-link-preview-style';
         style.textContent = [
+            '[data-mx-lp-hidden="1"]{display:none!important;}',
             '.mx-link-preview{display:flex!important;gap:10px;align-items:stretch;margin-top:8px;padding:8px;border-radius:10px;background:rgba(128,128,128,.14);color:inherit;text-decoration:none;max-width:100%;box-sizing:border-box;overflow:hidden;font-family:inherit;}',
             '.mx-link-preview:hover{background:rgba(128,128,128,.22);}',
             '.mx-link-preview__img{width:96px;height:72px;object-fit:cover;border-radius:6px;flex:0 0 auto;background:rgba(128,128,128,.2);}',
@@ -2830,14 +2894,14 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         (document.head || document.documentElement).appendChild(style);
     }
 
-    function createCard(preview) {
+    function createCard(preview, urlStr) {
         ensureStyle();
         var link = document.createElement('a');
         link.className = 'mx-link-preview';
         link.href = preview.url;
         link.target = '_blank';
         link.rel = 'noreferrer noopener nofollow';
-        link.setAttribute('data-mx-link-preview', preview.url);
+        link.setAttribute('data-mx-link-preview', urlStr);
         link.setAttribute('aria-label', 'Link preview: ' + (preview.title || safeHost(preview.url)));
         if (preview.imageDataUrl && /^data:image\/(jpeg|png|webp);base64,/i.test(preview.imageDataUrl)) {
             var img = document.createElement('img');
@@ -2856,7 +2920,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         body.appendChild(title);
         var domain = document.createElement('span');
         domain.className = 'mx-link-preview__domain';
-        domain.textContent = safeHost(preview.url).replace(/^www\./, '');
+        domain.textContent = preview.siteName || safeHost(preview.url).replace(/^www\./, '');
         body.appendChild(domain);
         if (preview.description) {
             var desc = document.createElement('span');
@@ -2871,18 +2935,18 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     function injectPreview(article, urlStr, preview) {
         if (!article.isConnected || hasCard(article, urlStr)) return;
         if (article.querySelectorAll(SELECTOR_CARD).length >= MAX_PREVIEWS_PER_MESSAGE) return;
-        var att = findAttachment(article, urlStr);
+        if (hasNativeRichPreview(article, urlStr)) return;
+        var fallbacks = findFallbackAttachments(article, urlStr);
         var plainLinks = findPlainLinks(article, urlStr);
-        var fallback = att && isFallbackAttachment(att, urlStr) ? att : null;
-        if (att && !fallback) return;
+        var fallback = fallbacks.length > 0 ? fallbacks[0] : null;
         if (!fallback && plainLinks.length === 0) return;
-        var card = createCard(preview);
+        var card = createCard(preview, urlStr);
         if (fallback && fallback.parentElement) {
             fallback.parentElement.insertBefore(card, fallback);
-            fallback.style.display = 'none';
-            fallback.setAttribute('data-mx-lp-hidden', '1');
+            hideFallback(fallback);
         } else {
-            var bubble = findBubble(article, plainLinks[0]);
+            var anchor = fallback || plainLinks[0];
+            var bubble = findBubble(article, anchor);
             bubble.appendChild(card);
         }
         log('card injected host=' + safeHost(urlStr) + ' provider=' + (preview.provider || '?'));
@@ -2921,9 +2985,26 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         if (cached !== undefined) return Promise.resolve(cached);
         if (inflight.has(url)) return inflight.get(url);
         var invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
-        if (typeof invoke !== 'function') return Promise.resolve(null);
+        if (typeof invoke !== 'function') {
+            cacheSet(url, { status: 'failed', until: Date.now() + FAIL_TTL_MS });
+            log('failed host=' + safeHost(url) + ' reason=no-ipc');
+            return Promise.resolve(null);
+        }
         var started = Date.now();
-        var pending = invoke('fetch_link_preview', { url: url }).then(function(res) {
+        var raw;
+        try {
+            raw = invoke('fetch_link_preview', { url: url });
+        } catch(err) {
+            cacheSet(url, { status: 'failed', until: Date.now() + FAIL_TTL_MS });
+            log('failed host=' + safeHost(url) + ' reason=' + String(err).slice(0, 80));
+            return Promise.resolve(null);
+        }
+        if (!raw || typeof raw.then !== 'function') {
+            cacheSet(url, { status: 'failed', until: Date.now() + FAIL_TTL_MS });
+            log('failed host=' + safeHost(url) + ' reason=non-promise');
+            return Promise.resolve(null);
+        }
+        var pending = raw.then(function(res) {
             if (!res || !res.title || res.provider === 'fallback') throw new Error('empty preview');
             var preview = {
                 url: res.url || url,
@@ -2936,9 +3017,9 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
             cacheSet(url, { status: 'loaded', preview: preview, at: Date.now() });
             log('loaded host=' + safeHost(url) + ' provider=' + preview.provider + ' ms=' + (Date.now() - started) + ' img=' + (preview.imageDataUrl ? 1 : 0));
             return preview;
-        }).catch(function() {
+        }).catch(function(err) {
             cacheSet(url, { status: 'failed', until: Date.now() + FAIL_TTL_MS });
-            log('failed host=' + safeHost(url));
+            log('failed host=' + safeHost(url) + ' reason=' + String(err).slice(0, 80));
             return null;
         }).then(function(res) {
             inflight.delete(url);
@@ -2949,19 +3030,29 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         return pending;
     }
 
+    function articleSettleMap(article) {
+        var map = articleSettled.get(article);
+        if (!map) {
+            map = Object.create(null);
+            articleSettled.set(article, map);
+        }
+        return map;
+    }
+
+    function articlePendingSet(article) {
+        var set = articlePending.get(article);
+        if (!set) {
+            set = new Set();
+            articlePending.set(article, set);
+        }
+        return set;
+    }
+
     function scanArticle(article) {
         if (!article || article.nodeType !== 1 || !article.isConnected) return;
         var now = Date.now();
-        var seenAt = articleSeenAt.get(article);
-        if (seenAt === undefined) {
-            articleSeenAt.set(article, now);
-            scheduleScan(SETTLE_MS + 50);
-            return;
-        }
-        if (now - seenAt < SETTLE_MS) {
-            scheduleScan(SETTLE_MS - (now - seenAt) + 20);
-            return;
-        }
+        var settleMap = articleSettleMap(article);
+        var pendingSet = articlePendingSet(article);
         var candidates = Object.create(null);
         var anchors = article.querySelectorAll('a[href]');
         for (var i = 0; i < anchors.length; i++) {
@@ -2975,37 +3066,87 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
             var att = atts[j];
             if (att.closest(SELECTOR_CARD)) continue;
             var au = resolveExternalUrl(att.getAttribute('href') || '');
-            if (au && isFallbackAttachment(att, au.href)) candidates[au.href] = true;
+            if (au) candidates[au.href] = true;
+        }
+        var waitMin = 0;
+        function noteWait(ms) {
+            var clamped = Math.max(50, Math.min(1100, ms));
+            if (waitMin === 0 || clamped < waitMin) waitMin = clamped;
         }
         Object.keys(candidates).forEach(function(url) {
-            if (hasCard(article, url)) return;
+            if (hasNativeRichPreview(article, url)) {
+                removeCardsFor(article, url);
+                var restorable = findFallbackAttachments(article, url);
+                for (var r = 0; r < restorable.length; r++) restoreFallback(restorable[r]);
+                var hiddenAnchors = findHiddenAttachments(article, url);
+                for (var d = 0; d < hiddenAnchors.length; d++) restoreFallback(hiddenAnchors[d]);
+                return;
+            }
+            if (hasCard(article, url)) {
+                var fallbackAnchors = findFallbackAttachments(article, url);
+                for (var h = 0; h < fallbackAnchors.length; h++) hideFallback(fallbackAnchors[h]);
+                return;
+            }
             var att = findAttachment(article, url);
             if (att && !isFallbackAttachment(att, url)) return;
             var links = findPlainLinks(article, url);
             if (!att && links.length === 0) return;
+            var firstSeen = settleMap[url];
+            if (firstSeen === undefined) {
+                settleMap[url] = now;
+                noteWait(SETTLE_MS + 50);
+                return;
+            }
+            var elapsed = now - firstSeen;
+            if (elapsed < SETTLE_MS) {
+                noteWait(SETTLE_MS - elapsed + 20);
+                return;
+            }
+            if (pendingSet.has(url)) return;
             var cached = cachedPreview(url);
+            if (cached === null) return;
+            var cardCount = article.querySelectorAll(SELECTOR_CARD).length;
+            var slots = MAX_PREVIEWS_PER_MESSAGE - cardCount - pendingSet.size;
+            if (slots <= 0) return;
             if (cached && typeof cached === 'object') {
                 injectPreview(article, url, cached);
                 return;
             }
-            if (cached === null) return;
-            fetchPreview(url);
+            pendingSet.add(url);
+            var settle = function() {
+                pendingSet.delete(url);
+                scheduleScan(0);
+            };
+            fetchPreview(url).then(settle, settle);
         });
+        if (waitMin > 0) scheduleScan(waitMin);
     }
 
     function scanAll() {
         scanTimer = null;
+        scanTimerAt = 0;
         try {
             var articles = document.querySelectorAll(SELECTOR_ARTICLE);
             for (var i = 0; i < articles.length; i++) scanArticle(articles[i]);
+            if (!initialScanLogged) {
+                initialScanLogged = true;
+                log('initial scan articles=' + articles.length);
+            }
         } catch(e) {
             log('scan error ' + String(e).slice(0, 120));
         }
     }
 
     function scheduleScan(delay) {
-        if (scanTimer !== null) return;
-        scanTimer = setTimeout(scanAll, typeof delay === 'number' ? delay : 300);
+        var ms = typeof delay === 'number' && delay >= 0 ? delay : SCAN_DEBOUNCE_MS;
+        var due = Date.now() + ms;
+        if (scanTimer !== null) {
+            if (scanTimerAt <= due) return;
+            clearTimeout(scanTimer);
+            scanTimer = null;
+        }
+        scanTimerAt = due;
+        scanTimer = setTimeout(scanAll, ms);
     }
 
     function startObserver() {
@@ -3014,12 +3155,21 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
                 for (var i = 0; i < muts.length; i++) {
                     var m = muts[i];
                     if (m.type === 'childList' && (m.addedNodes.length || m.removedNodes.length)) {
-                        scheduleScan(250);
+                        scheduleScan(SCAN_DEBOUNCE_MS);
                         return;
+                    }
+                    if (m.type === 'attributes' && m.attributeName === 'data-mx-lp-hidden') {
+                        if (m.target.getAttribute('data-mx-lp-hidden') !== '1') {
+                            scheduleScan(SCAN_DEBOUNCE_MS);
+                            return;
+                        }
                     }
                 }
             });
-            obs.observe(document.documentElement || document, { childList: true, subtree: true });
+            obs.observe(document.documentElement || document, {
+                childList: true, subtree: true,
+                attributes: true, attributeFilter: ['data-mx-lp-hidden']
+            });
         } catch(e) {
             log('observer install failed');
         }
@@ -10064,18 +10214,75 @@ mod tests {
         }
 
         #[test]
+        fn reconciles_native_rich_previews_and_hides_fallbacks_durably() {
+            // CSS attribute rule keeps hidden fallbacks hidden even if inline
+            // styles are touched or a card is removed/re-inserted.
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("[data-mx-lp-hidden=\"1\"]{display:none!important;}")
+            );
+            // Multi-attachment awareness: any non-fallback attachment for the
+            // URL wins over the injected card (a hidden fallback must not mask
+            // a newly-arrived native rich preview).
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("function findFallbackAttachments(article, urlStr)")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("function hasNativeRichPreview(article, urlStr)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function removeCardsFor(article, urlStr)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function restoreFallback(fallback)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function hideFallback(fallback)"));
+            // A hidden anchor that React upgraded in place (img/video added) is
+            // no longer classified as fallback, so restoring must also unhide
+            // attachments still carrying our data-mx-lp-hidden marker.
+            assert!(LINK_PREVIEW_SCRIPT.contains("function findHiddenAttachments(article, urlStr)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("if (a.getAttribute('data-mx-lp-hidden') !== '1') continue;"));
+            // Every attachment anchor URL is a reconciliation candidate (not
+            // only fallbacks) so a rich anchor that appeared in place of, or
+            // next to, a fallback still reaches hasNativeRichPreview.
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (au) candidates[au.href] = true;"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains(
+                "if (au && isFallbackAttachment(att, au.href)) candidates[au.href] = true;"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (hasCard(article, url)) {"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (hasNativeRichPreview(article, url)) {"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("removeCardsFor(article, url);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("restoreFallback(restorable[r]);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("restoreFallback(hiddenAnchors[d]);"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("if (hasNativeRichPreview(article, urlStr)) return;")
+            );
+            // Existing card + stripped hidden attribute: re-hide every matching
+            // fallback without refetching.
+            assert!(LINK_PREVIEW_SCRIPT.contains("hideFallback(fallbackAnchors[h]);"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("if (fallback.getAttribute('data-mx-lp-hidden') !== '1') {"));
+            // Observer watches the hidden attribute so React stripping it
+            // triggers a reconciliation scan.
+            assert!(LINK_PREVIEW_SCRIPT.contains("attributeFilter: ['data-mx-lp-hidden']"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("m.type === 'attributes' && m.attributeName === 'data-mx-lp-hidden'"));
+        }
+
+        #[test]
         fn injects_idempotent_cards_with_safe_rendering() {
             assert!(LINK_PREVIEW_SCRIPT.contains("var SELECTOR_CARD = '[data-mx-link-preview]';"));
-            assert!(LINK_PREVIEW_SCRIPT
-                .contains("link.setAttribute('data-mx-link-preview', preview.url);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function createCard(preview, urlStr)"));
+            // Marker uses the normalized scan key URL so reconciliation by
+            // URL key stays idempotent even when provider echoes a variant.
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("link.setAttribute('data-mx-link-preview', urlStr);")
+            );
             assert!(LINK_PREVIEW_SCRIPT
                 .contains("/^data:image\\/(jpeg|png|webp);base64,/i.test(preview.imageDataUrl)"));
             assert!(LINK_PREVIEW_SCRIPT
                 .contains("title.textContent = preview.title || safeHost(preview.url);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "domain.textContent = preview.siteName || safeHost(preview.url).replace(/^www\\./, '');"
+            ));
             assert!(LINK_PREVIEW_SCRIPT.contains("desc.textContent = preview.description;"));
             assert!(LINK_PREVIEW_SCRIPT.contains("MAX_PREVIEWS_PER_MESSAGE = 3"));
             assert!(LINK_PREVIEW_SCRIPT.contains("SETTLE_MS = 1000"));
-            assert!(!LINK_PREVIEW_SCRIPT.contains("innerHTML = preview"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("innerHTML"));
         }
 
         #[test]
@@ -10085,6 +10292,62 @@ mod tests {
             assert!(LINK_PREVIEW_SCRIPT.contains("SUCCESS_TTL_MS = 30 * 60 * 1000"));
             assert!(LINK_PREVIEW_SCRIPT.contains("FAIL_TTL_MS = 5 * 60 * 1000"));
             assert!(LINK_PREVIEW_SCRIPT.contains("inflight.has(url)"));
+            // findBubble must return the NEAREST ancestor with background or
+            // border radius instead of overwriting with outer ancestors.
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (hasBg || radius > 0) return el;"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("best = el"));
+        }
+
+        #[test]
+        fn settles_per_article_url_and_upgrades_timers() {
+            // Settle window is tracked per (article, URL), not per article.
+            assert!(LINK_PREVIEW_SCRIPT.contains("var articleSettled = new WeakMap();"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("settleMap[url] = now;"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("articleSeenAt"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function articleSettleMap(article)"));
+            // Earliest remaining wait is clamped to 50..1100 ms.
+            assert!(LINK_PREVIEW_SCRIPT.contains("function noteWait(ms)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("Math.max(50, Math.min(1100, ms))"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("noteWait(SETTLE_MS + 50);"));
+            // An earlier scan request replaces a later pending timer.
+            assert!(LINK_PREVIEW_SCRIPT.contains("scanTimerAt"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (scanTimerAt <= due) return;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("clearTimeout(scanTimer);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains(": SCAN_DEBOUNCE_MS;"));
+        }
+
+        #[test]
+        fn caps_pending_preview_work_per_message() {
+            // Slots account for existing cards AND in-flight/queued fetches.
+            assert!(LINK_PREVIEW_SCRIPT.contains("var articlePending = new WeakMap();"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("MAX_PREVIEWS_PER_MESSAGE - cardCount - pendingSet.size"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (slots <= 0) return;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (pendingSet.has(url)) return;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("pendingSet.add(url);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("pendingSet.delete(url);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function articlePendingSet(article)"));
+        }
+
+        #[test]
+        fn reduces_observer_load_and_handles_invoke_failures() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("var SCAN_DEBOUNCE_MS = 600;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("scheduleScan(SCAN_DEBOUNCE_MS);"));
+            // Avoid forced-layout innerText reads; textContent only.
+            assert!(!LINK_PREVIEW_SCRIPT.contains("innerText"));
+            // One-time diagnostic so a selector miss is visible in logs.
+            assert!(LINK_PREVIEW_SCRIPT.contains("var initialScanLogged = false;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("initial scan articles=' + articles.length"));
+            // Synchronous invoke throws / non-promise returns are contained
+            // and cached as failures with a safe reason string.
+            assert!(LINK_PREVIEW_SCRIPT.contains("typeof raw.then !== 'function'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("reason=' + String(err).slice(0, 80)"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("raw = invoke('fetch_link_preview', { url: url });")
+            );
+            // Missing IPC must cache a failure too; otherwise the pending
+            // cleanup would reschedule scan(0) into a tight retry loop.
+            assert!(LINK_PREVIEW_SCRIPT.contains("reason=no-ipc"));
         }
 
         #[test]
