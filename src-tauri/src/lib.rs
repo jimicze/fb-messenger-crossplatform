@@ -2179,19 +2179,6 @@ fn build_scrollbar_fix_script(is_macos: bool) -> String {
                 background: rgba(128, 128, 128, 0.65) !important;
             }}
             ::-webkit-scrollbar-corner {{ background: transparent !important; }}
-
-            /* Chat theme backdrop guard (macOS WKWebView E2EE scroll repaint):
-             * Messenger paints a full-pane purple→blue linear-gradient on the
-             * chat-theme root behind the transparent message viewport. While
-             * E2EE history batches decrypt and the virtual list re-lays out,
-             * WKWebView can expose that layer as a large colored block for a
-             * frame (content then appears to jump). Replace only the theme
-             * root backdrop; outgoing bubble gradients use the CSS variable
-             * and stay untouched because the variable definition remains. */
-            [style*="--chat-outgoing-message-background-gradient"][style*="--chat-composer-button-color"] {{
-                background-image: none !important;
-                background-color: var(--surface-background, Canvas) !important;
-            }}
         `;
         return style;
     }}
@@ -10493,23 +10480,6 @@ mod tests {
     ///
     /// These tests keep the three lists in sync:
     ///   `generate_handler!` (rust) ↔ build.rs app manifest ↔ capabilities.
-    mod chat_theme_backdrop {
-        use super::super::build_scrollbar_fix_script;
-
-        #[test]
-        fn neutralizes_chat_theme_gradient_backdrop_on_all_platforms() {
-            for is_macos in [true, false] {
-                let script = build_scrollbar_fix_script(is_macos);
-                assert!(script.contains(
-                    "[style*=\"--chat-outgoing-message-background-gradient\"][style*=\"--chat-composer-button-color\"]"
-                ));
-                assert!(script.contains("background-image: none !important;"));
-                assert!(script
-                    .contains("background-color: var(--surface-background, Canvas) !important;"));
-            }
-        }
-    }
-
     mod app_command_acl {
         use std::collections::BTreeSet;
 
