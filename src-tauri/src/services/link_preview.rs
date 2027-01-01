@@ -119,6 +119,13 @@ impl ContentKind {
             }
         }
     }
+
+    /// HTML metadata lives in `<head>`, so huge pages (SPAs / large DOMs) can
+    /// be safely truncated at the body cap instead of failing outright.
+    /// JSON and image responses must remain strict.
+    fn allows_truncation(self) -> bool {
+        matches!(self, Self::Html)
+    }
 }
 
 static FETCH_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
@@ -538,26 +545,52 @@ async fn get_limited(
         if !kind.accepts(&content_type) {
             return Err("unexpected content-type".to_string());
         }
-        if !content_length_allowed(resp.content_length(), max_bytes) {
+        if !kind.allows_truncation() && !content_length_allowed(resp.content_length(), max_bytes) {
             return Err("response too large".to_string());
         }
-        let bytes = read_limited(resp, max_bytes).await?;
+        let bytes = read_limited(resp, max_bytes, kind.allows_truncation()).await?;
         return Ok((current, content_type, bytes));
     }
     Err("too many redirects".to_string())
 }
 
-async fn read_limited(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// Append one response chunk while enforcing `max_bytes`.
+///
+/// Returns `Ok(true)` when the cap was reached and truncated (only allowed for
+/// HTML); returns `Err("response too large")` when strict JSON/image content
+/// exceeds the cap. `out` is left unchanged on the strict error path.
+fn read_capped_chunk(
+    out: &mut Vec<u8>,
+    chunk: &[u8],
+    max_bytes: usize,
+    allow_truncation: bool,
+) -> Result<bool, String> {
+    if out.len() + chunk.len() > max_bytes {
+        if allow_truncation {
+            let remaining = max_bytes.saturating_sub(out.len());
+            out.extend_from_slice(&chunk[..remaining]);
+            return Ok(true);
+        }
+        return Err("response too large".to_string());
+    }
+    out.extend_from_slice(chunk);
+    Ok(false)
+}
+
+async fn read_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    allow_truncation: bool,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     while let Some(chunk) = resp
         .chunk()
         .await
         .map_err(|_| "body read failed".to_string())?
     {
-        if out.len() + chunk.len() > max_bytes {
-            return Err("response too large".to_string());
+        if read_capped_chunk(&mut out, &chunk, max_bytes, allow_truncation)? {
+            break;
         }
-        out.extend_from_slice(&chunk);
     }
     Ok(out)
 }
@@ -1029,6 +1062,41 @@ mod tests {
         assert!(content_length_allowed(None, 10));
         assert!(content_length_allowed(Some(10), 10));
         assert!(!content_length_allowed(Some(11), 10));
+    }
+
+    #[test]
+    fn html_body_is_truncated_at_cap_instead_of_failing() {
+        assert!(ContentKind::Html.allows_truncation());
+        assert!(!ContentKind::Json.allows_truncation());
+        assert!(!ContentKind::Image.allows_truncation());
+
+        let mut out = Vec::new();
+        assert!(!read_capped_chunk(&mut out, b"<title>Hi", 100, true).unwrap());
+        assert!(read_capped_chunk(&mut out, &[b'x'; 200], 100, true).unwrap());
+        assert_eq!(out.len(), 100);
+        assert!(out.starts_with(b"<title>Hi"));
+
+        let mut strict = Vec::new();
+        assert!(read_capped_chunk(&mut strict, &[b'y'; 200], 100, false).is_err());
+        assert!(strict.is_empty());
+    }
+
+    #[test]
+    fn truncated_large_html_still_parses_head_metadata() {
+        let mut html = String::from(
+            "<html><head><title>Big Page</title><meta property=\"og:description\" content=\"Desc\"></head><body>",
+        );
+        html.push_str(&"x".repeat(MAX_HTML_BYTES));
+        let mut out = Vec::new();
+        for chunk in html.as_bytes().chunks(16 * 1024) {
+            if read_capped_chunk(&mut out, chunk, MAX_HTML_BYTES, true).unwrap() {
+                break;
+            }
+        }
+        assert!(out.len() <= MAX_HTML_BYTES);
+        let meta = parse_html_meta(&String::from_utf8_lossy(&out));
+        assert_eq!(meta.title.as_deref(), Some("Big Page"));
+        assert_eq!(meta.description.as_deref(), Some("Desc"));
     }
 
     #[test]
