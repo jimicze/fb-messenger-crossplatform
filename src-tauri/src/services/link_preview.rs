@@ -1458,5 +1458,48 @@ mod tests {
         );
         assert_eq!(unquoted.description.as_deref(), Some("it's"));
         assert_eq!(unquoted.title.as_deref(), Some("After"));
+
+        // `<` inside a quoted value is fine; an unclosed quote returns None.
+        let angle = parse_html_meta(
+            r#"<meta property="og:title" content="A < B > C"><meta property="og:site_name" content="Site""#,
+        );
+        assert_eq!(angle.title.as_deref(), Some("A < B > C"));
+        assert_eq!(angle.site_name, None);
+        assert_eq!(find_tag_end("<meta content=\"unterminated>", 0), None);
+        assert_eq!(find_tag_end("<meta content=value", 0), None);
+    }
+
+    #[test]
+    fn parses_jpeg_with_exif_app1_and_progressive_sof2() {
+        let mut bytes = vec![0xff, 0xd8];
+        // APP1 payload contains fake SOF0 bytes that must be skipped by segment length.
+        let payload = [
+            0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00,
+        ];
+        let segment_len = (2 + payload.len()) as u16;
+        bytes.extend_from_slice(&[0xff, 0xe1]);
+        bytes.extend_from_slice(&segment_len.to_be_bytes());
+        bytes.extend_from_slice(&payload);
+        // Progressive frame header (SOF2).
+        bytes.extend_from_slice(&[0xff, 0xc2, 0x00, 0x0b, 0x08]);
+        bytes.extend_from_slice(&768u16.to_be_bytes());
+        bytes.extend_from_slice(&1024u16.to_be_bytes());
+        bytes.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        assert_eq!(detect_image_mime("image/jpeg", &bytes), Some("image/jpeg"));
+        assert_eq!(image_dimensions("image/jpeg", &bytes), Some((1024, 768)));
+    }
+
+    #[test]
+    fn rejects_truncated_or_unknown_image_headers_without_error() {
+        let png = png_with_size(640, 480);
+        assert_eq!(image_dimensions("image/png", &png[..20]), None);
+        assert_eq!(accepted_image_mime("image/png", &png[..23]), None);
+        let webp = webp_vp8_with_size(640, 480);
+        assert_eq!(image_dimensions("image/webp", &webp[..24]), None);
+        let jpeg = jpeg_with_size(640, 480);
+        assert_eq!(image_dimensions("image/jpeg", &jpeg[..10]), None);
+        let mut unknown_webp = webp;
+        unknown_webp[12..16].copy_from_slice(b"NOPE");
+        assert_eq!(image_dimensions("image/webp", &unknown_webp), None);
     }
 }

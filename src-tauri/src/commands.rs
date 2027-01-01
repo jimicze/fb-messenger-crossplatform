@@ -1068,6 +1068,28 @@ fn open_external_url(app: &AppHandle, url: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Interpret a settings load result for link-preview permission.
+/// Fails closed when settings cannot be read.
+fn link_previews_allowed(settings: Result<AppSettings, String>) -> bool {
+    settings.map(|s| s.link_previews_enabled).unwrap_or(false)
+}
+
+fn load_link_previews_enabled(app: &AppHandle) -> bool {
+    let loaded = crate::services::auth::load_settings(app);
+    if let Err(e) = &loaded {
+        log::warn!("[LinkPreview] settings load failed: {e}");
+    }
+    link_previews_allowed(loaded)
+}
+
+/// Returns whether automatic link previews are enabled in persisted settings.
+/// Callable from remote origins so the injected script can sync its live gate
+/// with the authoritative Rust-side setting on every page load.
+#[tauri::command]
+pub fn get_link_previews_enabled(app: AppHandle) -> bool {
+    load_link_previews_enabled(&app)
+}
+
 /// Fetch external link metadata and optional thumbnail for a preview card.
 ///
 /// Callable from remote messenger.com JS, so all URL/SSRF/body-size limits
@@ -1077,14 +1099,7 @@ pub async fn fetch_link_preview(
     url: String,
     app: AppHandle,
 ) -> Result<crate::services::link_preview::LinkPreview, String> {
-    let link_previews_enabled = match crate::services::auth::load_settings(&app) {
-        Ok(settings) => settings.link_previews_enabled,
-        Err(e) => {
-            log::warn!("[LinkPreview] settings load failed: {e}");
-            false
-        }
-    };
-    if !link_previews_enabled {
+    if !load_link_previews_enabled(&app) {
         return Err("link previews disabled".to_string());
     }
     crate::services::link_preview::fetch_link_preview(&url).await
@@ -1627,10 +1642,16 @@ mod tests {
 
     #[test]
     fn fetch_link_preview_command_respects_privacy_toggle() {
+        assert!(link_previews_allowed(Ok(AppSettings::default())));
+        let disabled = AppSettings {
+            link_previews_enabled: false,
+            ..Default::default()
+        };
+        assert!(!link_previews_allowed(Ok(disabled)));
+        assert!(!link_previews_allowed(Err("corrupt settings".to_string())));
         const SOURCE: &str = include_str!("commands.rs");
-        assert!(SOURCE.contains("settings.link_previews_enabled"));
-        assert!(SOURCE.contains("if !link_previews_enabled {"));
-        assert!(SOURCE.contains("return Err(\"link previews disabled\".to_string());"));
+        assert!(SOURCE.contains("if !load_link_previews_enabled(&app) {"));
+        assert!(SOURCE.contains("pub fn get_link_previews_enabled(app: AppHandle) -> bool"));
     }
 
     #[test]

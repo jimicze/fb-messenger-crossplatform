@@ -9,7 +9,8 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "build:debug": "tauri build -- --debug && open src-tauri/target/debug/bundle/macos",
-    "artifacts:pull": "bash scripts/pull-debug-artifacts.sh"
+    "artifacts:pull": "bash scripts/pull-debug-artifacts.sh",
+    "test:link-preview": "node scripts/test-link-preview.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.11.0",

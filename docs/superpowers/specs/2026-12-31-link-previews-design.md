@@ -46,7 +46,7 @@ Covered cases:
 
 ## Privacy Tradeoff
 
-Automatic preview fetching is enabled by default (`link_previews_enabled = true`). When a message renders, the app contacts the destination host (and provider oEmbed/thumbnail hosts) from the recipient's device, which reveals the recipient's IP address and viewing time to that host without a click — including in E2EE conversations where the URL is sender-controlled. This matches the approved automatic-preview goal and is documented here rather than hidden; users who do not accept this tradeoff can disable `Automatic link previews` in the tray menu (Windows/Linux) or app menu (macOS). The menu toggle persists the setting, pauses/resumes the injected script live, removes injected cards and restores hidden fallback anchors when disabled, and the Rust command also rejects fetches while disabled.
+Automatic preview fetching is enabled by default (`link_previews_enabled = true`). When a message renders, the app contacts the destination host (and provider oEmbed/thumbnail hosts) from the recipient's device, which reveals the recipient's IP address and viewing time to that host without a click — including in E2EE conversations where the URL is sender-controlled. This matches the approved automatic-preview goal and is documented here rather than hidden; users who do not accept this tradeoff can disable `Automatic link previews` in the tray menu (Windows/Linux) or app menu (macOS). The menu toggle persists the setting and applies it live (removes injected cards and restores hidden fallback anchors when disabled). On every page load the injected script starts paused and queries the read-only Rust command `get_link_previews_enabled` for the authoritative persisted setting (origin-independent, unlike sessionStorage); the Rust `fetch_link_preview` command also rejects fetches while disabled (fails closed on settings-read errors). “Log out & clear all data” resets all settings to defaults, including re-enabling link previews.
 
 ## Approaches Considered
 
@@ -170,7 +170,7 @@ Re-check the article right before injection. If a native rich preview appeared d
 - Debounce candidate processing (~800–1200 ms) after DOM mutations / navigation so native Messenger previews get first chance to load.
 - Per-page memory cache: `Map<url, { status, preview }>` with TTL (e.g. 30 min) and bounded size (~200 entries).
 - In-flight deduplication: one invoke per URL at a time; concurrent message elements reuse the same promise.
-- Negative cache for failures (~5 min) so failed URLs do not spam invokes; timeout/queue failures use a short 15 s TTL so transient congestion retries quickly.
+- Negative cache for failures (~5 min) so failed URLs do not spam invokes; timeout/queue failures (including reqwest per-request `timeout`) use a short 15 s TTL so transient congestion retries quickly. `"link previews disabled"` failures are not cached and immediately pause the script; re-enabling the setting clears all failed cache entries and triggers a fresh scan.
 - Process only rendered messages (MutationObserver + initial scan); virtualized messages re-entering DOM reuse cache, no background history scan.
 - Limit to at most 3 unique external previews per message to bound UI/network work.
 
