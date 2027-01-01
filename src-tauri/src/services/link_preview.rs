@@ -18,6 +18,20 @@ const MAX_JSON_BYTES: usize = 128 * 1024;
 const MAX_IMAGE_BYTES: usize = 1024 * 1024;
 const MAX_REDIRECTS: usize = 4;
 const MAX_CONCURRENT_FETCHES: usize = 4;
+/// Maximum time a request may wait for a fetch permit. This is deliberately
+/// separate from `FETCH_TIMEOUT`: queued requests must still receive the full
+/// fetch/parse budget once they start.
+const QUEUE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total network/parse budget once a permit has been acquired.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Thumbnails are optional. Reserve a small margin before the overall deadline
+/// so a stalled image request returns the already-fetched text metadata
+/// instead of letting the outer timeout discard the whole preview.
+const THUMBNAIL_BUDGET_MARGIN: Duration = Duration::from_millis(150);
+/// Reject decoded image dimensions/pixel counts that could exhaust WebView
+/// memory (e.g. tiny compressed PNG decompression bombs).
+const MAX_IMAGE_DIMENSION: u32 = 4096;
+const MAX_IMAGE_PIXELS: u64 = 8 * 1024 * 1024;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_DESCRIPTION_CHARS: usize = 300;
 const MAX_SITE_NAME_CHARS: usize = 80;
@@ -131,28 +145,39 @@ impl ContentKind {
 static FETCH_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
 
 /// Fetch oEmbed or Open Graph metadata for a URL.
+///
+/// Waiting in the concurrency queue is bounded separately (`QUEUE_TIMEOUT`)
+/// from the actual fetch budget (`FETCH_TIMEOUT`), so a queued request never
+/// loses its network/parse deadline before it starts.
 pub async fn fetch_link_preview(raw_url: &str) -> Result<LinkPreview, String> {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let _permit = FETCH_SEMAPHORE
+    let permit = tokio::time::timeout(
+        QUEUE_TIMEOUT,
+        FETCH_SEMAPHORE
             .get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_FETCHES))
-            .acquire()
-            .await
-            .map_err(|_| "preview fetch unavailable".to_string())?;
-        fetch_link_preview_inner(raw_url).await
-    })
+            .acquire(),
+    )
     .await
-    .map_err(|_| "preview fetch timed out".to_string())?
+    .map_err(|_| "preview fetch queue timed out".to_string())?
+    .map_err(|_| "preview fetch unavailable".to_string())?;
+    let _permit = permit;
+    let deadline = tokio::time::Instant::now() + FETCH_TIMEOUT;
+    tokio::time::timeout_at(deadline, fetch_link_preview_inner(raw_url, deadline))
+        .await
+        .map_err(|_| "preview fetch timed out".to_string())?
 }
 
-async fn fetch_link_preview_inner(raw_url: &str) -> Result<LinkPreview, String> {
+async fn fetch_link_preview_inner(
+    raw_url: &str,
+    deadline: tokio::time::Instant,
+) -> Result<LinkPreview, String> {
     let url = validate_public_url(raw_url)?;
-    if let Some(preview) = fetch_oembed(&url).await {
+    if let Some(preview) = fetch_oembed(&url, deadline).await {
         return Ok(preview);
     }
-    fetch_opengraph(&url).await
+    fetch_opengraph(&url, deadline).await
 }
 
-async fn fetch_oembed(url: &Url) -> Option<LinkPreview> {
+async fn fetch_oembed(url: &Url, deadline: tokio::time::Instant) -> Option<LinkPreview> {
     let provider = oembed_provider_for(url)?;
     let endpoint = Url::parse(&build_oembed_url(provider, url)).ok()?;
     let (_final_url, _ct, bytes) = get_limited(endpoint, MAX_JSON_BYTES, ContentKind::Json)
@@ -162,7 +187,7 @@ async fn fetch_oembed(url: &Url) -> Option<LinkPreview> {
     let meta = parse_oembed_meta(&json)?;
     let image_data_url = match meta.thumbnail_url.as_deref() {
         Some(raw) => match Url::parse(raw) {
-            Ok(image_url) => fetch_image_data_url(image_url).await,
+            Ok(image_url) => fetch_image_before(deadline, image_url).await,
             Err(_) => None,
         },
         None => None,
@@ -185,7 +210,7 @@ async fn fetch_oembed(url: &Url) -> Option<LinkPreview> {
     })
 }
 
-async fn fetch_opengraph(url: &Url) -> Result<LinkPreview, String> {
+async fn fetch_opengraph(url: &Url, deadline: tokio::time::Instant) -> Result<LinkPreview, String> {
     let (final_url, _ct, bytes) =
         get_limited(url.clone(), MAX_HTML_BYTES, ContentKind::Html).await?;
     let html = String::from_utf8_lossy(&bytes);
@@ -209,7 +234,7 @@ async fn fetch_opengraph(url: &Url) -> Result<LinkPreview, String> {
         .unwrap_or(fallback_host);
     let image_data_url = match meta.image.as_deref() {
         Some(raw) => match final_url.join(raw) {
-            Ok(image_url) => fetch_image_data_url(image_url).await,
+            Ok(image_url) => fetch_image_before(deadline, image_url).await,
             Err(_) => None,
         },
         None => None,
@@ -243,15 +268,50 @@ fn opengraph_provider(has_text_metadata: bool, has_image: bool) -> &'static str 
     }
 }
 
+/// Time budget left for an optional thumbnail fetch. Returns `None` when less
+/// than `THUMBNAIL_BUDGET_MARGIN` remains so the text preview can still be
+/// returned before the outer fetch deadline fires.
+fn thumbnail_budget(remaining: Duration) -> Option<Duration> {
+    remaining
+        .checked_sub(THUMBNAIL_BUDGET_MARGIN)
+        .filter(|budget| !budget.is_zero())
+}
+
+async fn fetch_image_before(deadline: tokio::time::Instant, url: Url) -> Option<String> {
+    let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
+    let budget = thumbnail_budget(remaining)?;
+    tokio::time::timeout(budget, fetch_image_data_url(url))
+        .await
+        .ok()
+        .flatten()
+}
+
 async fn fetch_image_data_url(url: Url) -> Option<String> {
     let (_final_url, content_type, bytes) = get_limited(url, MAX_IMAGE_BYTES, ContentKind::Image)
         .await
         .ok()?;
-    let mime = detect_image_mime(&content_type, &bytes)?;
+    let mime = accepted_image_mime(&content_type, &bytes)?;
     Some(format!(
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(&bytes)
     ))
+}
+
+/// Validate MIME/magic bytes plus decoded dimensions/pixel count before an
+/// image is allowed into the WebView as an inline `data:` URL.
+fn accepted_image_mime(content_type: &str, bytes: &[u8]) -> Option<&'static str> {
+    let mime = detect_image_mime(content_type, bytes)?;
+    let (width, height) = image_dimensions(mime, bytes)?;
+    if width == 0
+        || height == 0
+        || width > MAX_IMAGE_DIMENSION
+        || height > MAX_IMAGE_DIMENSION
+        || u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS
+    {
+        log::debug!("[LinkPreview] rejected image dimensions {width}x{height} mime={mime}");
+        return None;
+    }
+    Some(mime)
 }
 
 fn parse_oembed_meta(json: &serde_json::Value) -> Option<OEmbedMeta> {
@@ -617,6 +677,145 @@ fn detect_image_mime(content_type: &str, bytes: &[u8]) -> Option<&'static str> {
     magic_ok.then_some(mime)
 }
 
+fn image_dimensions(mime: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    match mime {
+        "image/png" => png_dimensions(bytes),
+        "image/jpeg" => jpeg_dimensions(bytes),
+        "image/webp" => webp_dimensions(bytes),
+        _ => None,
+    }
+}
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    Some((width, height))
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] != 0xff {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xff {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[i];
+        i += 1;
+        match marker {
+            // Standalone markers without a length field.
+            0x01 | 0xd0..=0xd7 | 0xd8 => continue,
+            // End of image or start of scan reached without a frame header.
+            0x00 => continue,
+            0xd9 | 0xda => return None,
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                if i + 7 > bytes.len() {
+                    return None;
+                }
+                let height = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let width = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return Some((width, height));
+            }
+            _ => {
+                if i + 2 > bytes.len() {
+                    return None;
+                }
+                let segment_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                if segment_len < 2 {
+                    return None;
+                }
+                let next = i.checked_add(segment_len)?;
+                if next > bytes.len() {
+                    return None;
+                }
+                i = next;
+            }
+        }
+    }
+    None
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 20 {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8 " => {
+            if bytes.len() < 30 || bytes[23..26] != [0x9d, 0x01, 0x2a] {
+                return None;
+            }
+            let width = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff);
+            let height = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff);
+            Some((width, height))
+        }
+        b"VP8L" => {
+            if bytes.len() < 25 || bytes[20] != 0x2f {
+                return None;
+            }
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let width = (bits & 0x3fff) + 1;
+            let height = ((bits >> 14) & 0x3fff) + 1;
+            Some((width, height))
+        }
+        b"VP8X" => {
+            if bytes.len() < 30 {
+                return None;
+            }
+            let width = 1
+                + u32::from(bytes[24])
+                + (u32::from(bytes[25]) << 8)
+                + (u32::from(bytes[26]) << 16);
+            let height = 1
+                + u32::from(bytes[27])
+                + (u32::from(bytes[28]) << 8)
+                + (u32::from(bytes[29]) << 16);
+            Some((width, height))
+        }
+        _ => None,
+    }
+}
+
+/// Find the closing `>` of a tag starting at `start` (the `<` byte offset),
+/// ignoring `>` characters inside single- or double-quoted attribute values.
+/// Quotes only start an attribute value after `=`, so apostrophes inside
+/// unquoted attribute values do not swallow the rest of the document.
+fn find_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut quote = 0u8;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            let mut prev = i;
+            while prev > start + 1 && bytes[prev - 1].is_ascii_whitespace() {
+                prev -= 1;
+            }
+            if prev > start + 1 && bytes[prev - 1] == b'=' {
+                quote = b;
+            }
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn parse_html_meta(html: &str) -> HtmlMeta {
     let lower = html.to_ascii_lowercase();
     let mut metas: Vec<(String, String)> = Vec::new();
@@ -625,10 +824,9 @@ fn parse_html_meta(html: &str) -> HtmlMeta {
     let mut pos = 0usize;
     while let Some(rel) = lower[pos..].find('<') {
         let start = pos + rel;
-        let Some(gt_rel) = html[start..].find('>') else {
+        let Some(end) = find_tag_end(html, start) else {
             break;
         };
-        let end = start + gt_rel;
         let tag = &html[start + 1..end];
         let trimmed = tag.trim_start().to_ascii_lowercase();
         if trimmed.starts_with("meta")
@@ -1132,5 +1330,133 @@ mod tests {
             validate_public_url(&over_limit).unwrap_err(),
             "url too long"
         );
+    }
+
+    fn png_with_size(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bytes
+    }
+
+    fn jpeg_with_size(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xd8];
+        bytes.extend_from_slice(&[0xff, 0xe0, 0x00, 0x10]);
+        bytes.extend_from_slice(&[0u8; 14]);
+        bytes.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]);
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        bytes
+    }
+
+    fn webp_vp8_with_size(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 30];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WEBP");
+        bytes[12..16].copy_from_slice(b"VP8 ");
+        bytes[23..26].copy_from_slice(&[0x9d, 0x01, 0x2a]);
+        bytes[26..28].copy_from_slice(&width.to_le_bytes());
+        bytes[28..30].copy_from_slice(&height.to_le_bytes());
+        bytes
+    }
+
+    fn webp_vp8l_with_size(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = vec![0u8; 25];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WEBP");
+        bytes[12..16].copy_from_slice(b"VP8L");
+        bytes[20] = 0x2f;
+        let bits = u32::from(width - 1) | (u32::from(height - 1) << 14);
+        bytes[21..25].copy_from_slice(&bits.to_le_bytes());
+        bytes
+    }
+
+    fn webp_vp8x_with_size(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 30];
+        bytes[0..4].copy_from_slice(b"RIFF");
+        bytes[8..12].copy_from_slice(b"WEBP");
+        bytes[12..16].copy_from_slice(b"VP8X");
+        let w = (width - 1).to_le_bytes();
+        let h = (height - 1).to_le_bytes();
+        bytes[24..27].copy_from_slice(&w[..3]);
+        bytes[27..30].copy_from_slice(&h[..3]);
+        bytes
+    }
+
+    #[test]
+    fn parses_image_dimensions_for_all_supported_formats() {
+        let png = png_with_size(640, 480);
+        assert_eq!(image_dimensions("image/png", &png), Some((640, 480)));
+        let jpeg = jpeg_with_size(800, 600);
+        assert_eq!(image_dimensions("image/jpeg", &jpeg), Some((800, 600)));
+        let vp8 = webp_vp8_with_size(320, 240);
+        assert_eq!(image_dimensions("image/webp", &vp8), Some((320, 240)));
+        let vp8l = webp_vp8l_with_size(1024, 768);
+        assert_eq!(image_dimensions("image/webp", &vp8l), Some((1024, 768)));
+        let vp8x = webp_vp8x_with_size(1920, 1080);
+        assert_eq!(image_dimensions("image/webp", &vp8x), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn rejects_decompression_bomb_dimensions_before_returning_image() {
+        let bomb = png_with_size(12000, 12000);
+        assert_eq!(detect_image_mime("image/png", &bomb), Some("image/png"));
+        assert_eq!(accepted_image_mime("image/png", &bomb), None);
+        assert_eq!(
+            accepted_image_mime("image/png", &png_with_size(640, 480)),
+            Some("image/png")
+        );
+        assert_eq!(
+            accepted_image_mime("image/jpeg", &jpeg_with_size(12000, 100)),
+            None
+        );
+        // 3840x2160 (4K) stays inside the 8 MiB-pixel budget, 4096x4096 does not.
+        assert_eq!(
+            accepted_image_mime("image/webp", &webp_vp8_with_size(3840, 2160)),
+            Some("image/webp")
+        );
+        assert_eq!(
+            accepted_image_mime("image/webp", &webp_vp8_with_size(4096, 4096)),
+            None
+        );
+    }
+
+    #[test]
+    fn thumbnail_budget_reserves_margin_for_text_preview() {
+        assert_eq!(
+            thumbnail_budget(Duration::from_secs(5)),
+            Some(Duration::from_millis(4850))
+        );
+        assert_eq!(thumbnail_budget(THUMBNAIL_BUDGET_MARGIN), None);
+        assert_eq!(thumbnail_budget(Duration::from_millis(100)), None);
+    }
+
+    #[test]
+    fn parses_metadata_with_quoted_tag_delimiter_characters() {
+        let html = r#"<html><head>
+            <meta content="A > B" property="og:title">
+            <meta property="og:description" content="C > D &amp; E">
+            <meta name='og:site_name' content='Site > Name'>
+            <meta property="og:image" content="https://cdn.example.com/a>b.png">
+        </head></html>"#;
+        let meta = parse_html_meta(html);
+        assert_eq!(meta.title.as_deref(), Some("A > B"));
+        assert_eq!(meta.description.as_deref(), Some("C > D & E"));
+        assert_eq!(meta.site_name.as_deref(), Some("Site > Name"));
+        assert_eq!(
+            meta.image.as_deref(),
+            Some("https://cdn.example.com/a>b.png")
+        );
+
+        // Apostrophes inside unquoted attribute values must not hide the real tag end.
+        let unquoted = parse_html_meta(
+            r#"<meta name=description content=it's><meta property="og:title" content="After"></head>"#,
+        );
+        assert_eq!(unquoted.description.as_deref(), Some("it's"));
+        assert_eq!(unquoted.title.as_deref(), Some("After"));
     }
 }

@@ -29,6 +29,11 @@ pub struct AppSettings {
     pub start_minimized: bool,
     /// Whether to automatically check for updates in the background (once per month).
     pub auto_update: bool,
+    /// Whether automatic link previews may fetch sender-provided external URLs
+    /// from this device. Disabling prevents automatic preview fetching there
+    /// (which would otherwise reveal the viewer's IP address and viewing time
+    /// to the destination host).
+    pub link_previews_enabled: bool,
     /// Unix timestamp (seconds) of the last update check; `None` if never checked.
     pub last_update_check_secs: Option<u64>,
     /// Last visited Messenger thread URL (`/t/...` or `/e2ee/t/...`).
@@ -48,6 +53,7 @@ impl Default for AppSettings {
             autostart: false,
             start_minimized: false,
             auto_update: true,
+            link_previews_enabled: true,
             last_update_check_secs: None,
             last_messenger_url: None,
             appearance: "system".to_string(),
@@ -1069,7 +1075,18 @@ fn open_external_url(app: &AppHandle, url: &str) -> Result<(), String> {
 #[tauri::command]
 pub async fn fetch_link_preview(
     url: String,
+    app: AppHandle,
 ) -> Result<crate::services::link_preview::LinkPreview, String> {
+    let link_previews_enabled = match crate::services::auth::load_settings(&app) {
+        Ok(settings) => settings.link_previews_enabled,
+        Err(e) => {
+            log::warn!("[LinkPreview] settings load failed: {e}");
+            false
+        }
+    };
+    if !link_previews_enabled {
+        return Err("link previews disabled".to_string());
+    }
     crate::services::link_preview::fetch_link_preview(&url).await
 }
 
@@ -1587,6 +1604,7 @@ mod tests {
             autostart: true,
             start_minimized: true,
             auto_update: false,
+            link_previews_enabled: false,
             last_update_check_secs: Some(1_000_000),
             last_messenger_url: Some("https://www.messenger.com/t/123/".to_string()),
             appearance: "dark".to_string(),
@@ -1599,11 +1617,20 @@ mod tests {
         assert!(!deserialized.notification_sound);
         assert!(deserialized.autostart);
         assert!(deserialized.start_minimized);
+        assert!(!deserialized.link_previews_enabled);
         assert_eq!(
             deserialized.last_messenger_url.as_deref(),
             Some("https://www.messenger.com/t/123/")
         );
         assert_eq!(deserialized.appearance, "dark");
+    }
+
+    #[test]
+    fn fetch_link_preview_command_respects_privacy_toggle() {
+        const SOURCE: &str = include_str!("commands.rs");
+        assert!(SOURCE.contains("settings.link_previews_enabled"));
+        assert!(SOURCE.contains("if !link_previews_enabled {"));
+        assert!(SOURCE.contains("return Err(\"link previews disabled\".to_string());"));
     }
 
     #[test]
@@ -1627,6 +1654,7 @@ mod tests {
         assert!(settings.notification_sound);
         assert!(!settings.autostart);
         assert!(!settings.start_minimized);
+        assert!(settings.link_previews_enabled);
         assert_eq!(settings.last_messenger_url, None);
         // New appearance field defaults to "system"
         assert_eq!(settings.appearance, "system");

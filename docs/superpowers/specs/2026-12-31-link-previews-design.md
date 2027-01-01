@@ -42,8 +42,11 @@ Covered cases:
 - No changes to sending, Messenger's XMA protocol, or E2EE encryption.
 - No changes to the existing external-link click routing (`openExternal` / `open_popup` / link-shim handling).
 - No persistent on-disk preview cache.
-- No user-facing enable/disable setting; previews load automatically.
-- No in-app video playback; cards link out through the existing external-browser path.
+- Previews load automatically by default, but the user can disable automatic crawls in the tray/app menu (`Automatic link previews`). No in-app video playback; cards link out through the existing external-browser path.
+
+## Privacy Tradeoff
+
+Automatic preview fetching is enabled by default (`link_previews_enabled = true`). When a message renders, the app contacts the destination host (and provider oEmbed/thumbnail hosts) from the recipient's device, which reveals the recipient's IP address and viewing time to that host without a click — including in E2EE conversations where the URL is sender-controlled. This matches the approved automatic-preview goal and is documented here rather than hidden; users who do not accept this tradeoff can disable `Automatic link previews` in the tray menu (Windows/Linux) or app menu (macOS). The menu toggle persists the setting, pauses/resumes the injected script live, removes injected cards and restores hidden fallback anchors when disabled, and the Rust command also rejects fetches while disabled.
 
 ## Approaches Considered
 
@@ -124,7 +127,9 @@ Covered cases:
    - Only `http/https` image URLs.
    - Validate through the same SSRF-safe HTTP client.
    - Accept only `image/jpeg`, `image/png`, `image/webp` (by response content type and bytes sanity).
-   - Max 1 MiB; if too large or invalid, omit image and still return text metadata.
+   - Max 1 MiB; reject decoded dimensions over 4096 px per side or over 8 MiB pixels (header-parsed for PNG/JPEG/WebP) to prevent decompression bombs; if too large or invalid, omit image and still return text metadata.
+   - Optional thumbnail work runs within a budget leaving a 150 ms margin before the 10 s overall deadline, so a stalled image request returns the already-fetched text preview instead of failing the whole fetch.
+   - Concurrency queue waiting has a separate 30 s timeout; the 10 s fetch deadline starts only after a permit is acquired.
 5. **Field limits**: title max 200 chars, description max 300 chars, site name max 80 chars, normalized whitespace; strip control characters.
 
 ### HTTP Safety (Remote-Callable Command)
@@ -153,7 +158,7 @@ Because `fetch_link_preview` will be granted to remote `messenger.com` origins, 
 
 For each external `<a>` in an article:
 
-1. Find any Messenger attachment anchor in the same article for the same URL: `a[aria-label^="Open attachment"]`.
+1. Find any Messenger attachment anchor in the same article for the same URL: `a[href][aria-label]` whose `aria-label` starts with a supported localized "Open attachment" prefix (English, Czech, Slovak, Polish, German, French, Spanish, Italian, Portuguese, Dutch, Russian, Ukrainian, Serbian, Bulgarian, Turkish, Japanese, Korean, Chinese, Arabic, Persian, Urdu, Hindi, Bengali, Swedish, Danish, Norwegian, Finnish, Icelandic, Estonian, Latvian, Lithuanian, Slovenian, Hungarian, Romanian, Greek, Hebrew, Thai, Vietnamese, Indonesian, Filipino, Swahili, Welsh, Catalan). Detection is shared between fallback and native-rich checks.
 2. A Messenger attachment is considered **rich** if it contains an `<img>`/`<video>` or visible text beyond just the hostname/domain (title/description/author). If rich → skip; do not interfere.
 3. A Messenger attachment with no media and text matching only the URL hostname/domain is **fallback-only** → enrich.
 4. No attachment anchor for the URL → plain text link → enrich.
@@ -165,7 +170,7 @@ Re-check the article right before injection. If a native rich preview appeared d
 - Debounce candidate processing (~800–1200 ms) after DOM mutations / navigation so native Messenger previews get first chance to load.
 - Per-page memory cache: `Map<url, { status, preview }>` with TTL (e.g. 30 min) and bounded size (~200 entries).
 - In-flight deduplication: one invoke per URL at a time; concurrent message elements reuse the same promise.
-- Negative cache for failures (~5 min) so failed URLs do not spam invokes.
+- Negative cache for failures (~5 min) so failed URLs do not spam invokes; timeout/queue failures use a short 15 s TTL so transient congestion retries quickly.
 - Process only rendered messages (MutationObserver + initial scan); virtualized messages re-entering DOM reuse cache, no background history scan.
 - Limit to at most 3 unique external previews per message to bound UI/network work.
 
@@ -173,15 +178,16 @@ Re-check the article right before injection. If a native rich preview appeared d
 
 - Inject one preview element per URL directly into the message bubble; prefer using the nearest appropriate bubble container (closest ancestor inside the article with non-transparent background / rounded bubble or the fallback attachment's parent).
 - For fallback XMA attachments, hide the original fallback anchor/container after the card is successfully inserted (do not delete it from React's tree; use CSS `display:none` and a reversible data attribute) so only the rich card shows.
-- Card is an `<a>` pointing to the resolved external URL, `target="_blank"`, `rel="noreferrer noopener nofollow"`, so the existing capture-phase click interceptor routes clicks to the external browser.
+- Card is an `<a>` pointing to the resolved external URL, `target="_blank"`, `rel="noreferrer noopener nofollow"`. Its click listener prevents default and routes through the shared `open_external` + Facebook link-shim fallback helper (same as other external links), so allowlisted hosts such as `docs.google.com` open in the system browser instead of being swallowed by the popup policy; login/reCAPTCHA navigation behavior is unchanged.
 - Structure:
   - thumbnail `<img>` (if available, fixed compact box, `object-fit: cover`, `loading="lazy"`, empty alt / decorative),
   - title (bold, max 2 lines),
-  - domain/site name (muted),
+  - domain line: the actual destination hostname always comes first; a page-supplied `og:site_name` is only appended as secondary text when it differs (`host · site name`), never used to spoof the host,
   - description (muted, max 2 lines).
 - Use inline styles or a small injected `<style>` with neutral theme-aware colors (`currentColor`, translucent neutral background, subtle border/radius) that work in light and dark mode and inherit the bubble width. No reliance on Messenger's hashed atomic classes.
 - Mark card with `data-mx-link-preview="<normalized-url>"` and state attributes for idempotency.
-- On React re-render removing injected nodes, observer re-injects from cache if the message is still present.
+- On React re-render removing injected nodes, observer re-injects from cache if the message is still present. Cards whose URL is no longer a candidate in the article are removed first (message edits). When neither an injected card nor a native rich preview remains for a URL, marked fallback anchors are restored before waiting/retrying so a failed refetch never leaves the original attachment hidden.
+- Observer also watches `characterData` and `href`/`aria-label` attribute changes inside message articles (ignoring the script's own card DOM/marker additions) so in-place attachment text/URL/label updates trigger reconciliation.
 - If fetch fails, do not insert a card, leave Messenger's fallback/plain link unchanged.
 - Logging via `js_log` with `[LinkPreview]` prefix: success/failure, hostname, provider, elapsed ms; sanitize URLs (log host only, no query strings). All fire-and-forget `js_log` invokes must consume rejections with `.catch(function(){})` per existing invariant.
 

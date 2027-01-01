@@ -2694,10 +2694,29 @@ pub(crate) const CALL_BUTTON_UNLOCK_SCRIPT: &str = r#"(function() {
 const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     var SELECTOR_ARTICLE = '[role="article"]';
     var SELECTOR_CARD = '[data-mx-link-preview]';
-    var SELECTOR_ATTACHMENT = 'a[aria-label^="Open attachment"]';
+    var SELECTOR_ATTACHMENT = 'a[href][aria-label]';
+    // Messenger's "Open attachment, …" aria-label is localized. Keep common
+    // locales here so fallback detection and native-rich detection stay in sync.
+    var ATTACHMENT_LABEL_PREFIXES = [
+        'open attachment',
+        'otevřít přílohu', 'otvoriť prílohu', 'otwórz załącznik',
+        'anhang öffnen', 'ouvrir la pièce jointe', 'ouvrir la pièce',
+        'abrir archivo adjunto', 'abrir adjunto', 'apri allegato', 'abrir anexo',
+        'bijlage openen',
+        'открыть вложение', 'відкрити вкладення', 'отвори прилог', 'отваряне на прикачения файл',
+        'eki aç', 'ek dosyayı aç',
+        '添付ファイルを開く', '첨부 파일 열기', '打开附件', '開啟附件', '開啟附加檔案',
+        'فتح المرفق', 'باز کردن پیوست', 'منسلکہ کھولیں', 'संलग्नक खोलें', 'अटैचमेंट खोलें', 'সংযুক্তি খুলুন',
+        'öppna bilaga', 'åbn vedhæftning', 'åpne vedlegg', 'avaa liite',
+        'opna viðhengi', 'ava manus', 'atvērt pielikumu', 'atidaryti priedą', 'odpri prilogo',
+        'melléklet megnyitása', 'deschide atașamentul', 'άνοιγμα συνημμένου',
+        'פתיחת קובץ מצורף', 'เปิดไฟล์แนบ', 'mở tệp đính kèm', 'buka lampiran',
+        'buksan ang attachment', 'fungua kiambatisho', 'agor atodiad', 'obre el fitxer adjunt'
+    ];
     var MAX_PREVIEWS_PER_MESSAGE = 3;
     var SETTLE_MS = 1000;
     var FAIL_TTL_MS = 5 * 60 * 1000;
+    var TRANSIENT_FAIL_TTL_MS = 15 * 1000;
     var SUCCESS_TTL_MS = 30 * 60 * 1000;
     var MAX_CACHE_ENTRIES = 200;
     var MAX_CACHE_CHARS = 8 * 1024 * 1024;
@@ -2714,6 +2733,12 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     var scanTimer = null;
     var scanTimerAt = 0;
     var initialScanLogged = false;
+    var previewsEnabled = window.__mxLinkPreviewsInitialEnabled !== false;
+    try {
+        var storedPreviewSetting = sessionStorage.getItem('__mx_link_previews_enabled');
+        if (storedPreviewSetting === '0') previewsEnabled = false;
+        else if (storedPreviewSetting === '1') previewsEnabled = true;
+    } catch(_) {}
 
     function log(msg) {
         try {
@@ -2753,7 +2778,12 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     }
 
     function isAttachmentAnchor(anchor) {
-        return String(anchor.getAttribute('aria-label') || '').indexOf('Open attachment') === 0;
+        var label = String(anchor.getAttribute('aria-label') || '').trim().toLowerCase();
+        if (!label) return false;
+        for (var i = 0; i < ATTACHMENT_LABEL_PREFIXES.length; i++) {
+            if (label.indexOf(ATTACHMENT_LABEL_PREFIXES[i]) === 0) return true;
+        }
+        return false;
     }
 
     function isFallbackAttachment(anchor, urlStr) {
@@ -2777,7 +2807,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
         for (var i = 0; i < anchors.length; i++) {
             var a = anchors[i];
-            if (a.closest(SELECTOR_CARD)) continue;
+            if (a.closest(SELECTOR_CARD) || !isAttachmentAnchor(a)) continue;
             var u = resolveExternalUrl(a.getAttribute('href') || '');
             if (u && u.href === urlStr) return a;
         }
@@ -2789,7 +2819,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
         for (var i = 0; i < anchors.length; i++) {
             var a = anchors[i];
-            if (a.closest(SELECTOR_CARD)) continue;
+            if (a.closest(SELECTOR_CARD) || !isAttachmentAnchor(a)) continue;
             var u = resolveExternalUrl(a.getAttribute('href') || '');
             if (u && u.href === urlStr && isFallbackAttachment(a, urlStr)) out.push(a);
         }
@@ -2800,7 +2830,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
         for (var i = 0; i < anchors.length; i++) {
             var a = anchors[i];
-            if (a.closest(SELECTOR_CARD)) continue;
+            if (a.closest(SELECTOR_CARD) || !isAttachmentAnchor(a)) continue;
             var u = resolveExternalUrl(a.getAttribute('href') || '');
             if (u && u.href === urlStr && !isFallbackAttachment(a, urlStr)) return true;
         }
@@ -2812,7 +2842,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
         for (var i = 0; i < anchors.length; i++) {
             var a = anchors[i];
-            if (a.closest(SELECTOR_CARD)) continue;
+            if (a.closest(SELECTOR_CARD) || !isAttachmentAnchor(a)) continue;
             if (a.getAttribute('data-mx-lp-hidden') !== '1') continue;
             var u = resolveExternalUrl(a.getAttribute('href') || '');
             if (u && u.href === urlStr) out.push(a);
@@ -2848,6 +2878,22 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
                 card.parentElement.removeChild(card);
             }
         }
+    }
+
+    function removeStaleCards(article, candidates) {
+        var cards = article.querySelectorAll(SELECTOR_CARD);
+        for (var i = 0; i < cards.length; i++) {
+            var card = cards[i];
+            var cardUrl = card.getAttribute('data-mx-link-preview') || '';
+            if (!cardUrl || !Object.prototype.hasOwnProperty.call(candidates, cardUrl)) {
+                if (card.parentElement) card.parentElement.removeChild(card);
+            }
+        }
+    }
+
+    function restoreHiddenFallbacks(article, urlStr) {
+        var hiddenAnchors = findHiddenAttachments(article, urlStr);
+        for (var i = 0; i < hiddenAnchors.length; i++) restoreFallback(hiddenAnchors[i]);
     }
 
     function hideFallback(fallback) {
@@ -2901,6 +2947,30 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         (document.head || document.documentElement).appendChild(style);
     }
 
+    function openCardExternalFallback(urlStr) {
+        try {
+            var invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+            if (typeof invoke === 'function') {
+                var pending = invoke('open_external', { url: urlStr });
+                if (pending && typeof pending.catch === 'function') {
+                    pending.catch(function() {
+                        try {
+                            window.location.assign(
+                                'https://l.facebook.com/l.php?u=' + encodeURIComponent(urlStr)
+                            );
+                        } catch(_) {}
+                    });
+                    return;
+                }
+            }
+        } catch(_) {}
+        try {
+            window.location.assign(
+                'https://l.facebook.com/l.php?u=' + encodeURIComponent(urlStr)
+            );
+        } catch(_) {}
+    }
+
     function createCard(preview, urlStr) {
         ensureStyle();
         var link = document.createElement('a');
@@ -2909,7 +2979,22 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         link.target = '_blank';
         link.rel = 'noreferrer noopener nofollow';
         link.setAttribute('data-mx-link-preview', urlStr);
-        link.setAttribute('aria-label', 'Link preview: ' + (preview.title || safeHost(preview.url)));
+        var displayHost = safeHost(preview.url).replace(/^www\./, '');
+        link.setAttribute('aria-label', 'Link preview: ' + (preview.title || displayHost) + ' (' + displayHost + ')');
+        link.addEventListener('click', function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var dest = link.href;
+            try {
+                var parsed = new URL(dest);
+                if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+            } catch(_) { return; }
+            if (typeof window.__mxOpenExternal === 'function') {
+                window.__mxOpenExternal(dest);
+            } else {
+                openCardExternalFallback(dest);
+            }
+        });
         if (preview.imageDataUrl && /^data:image\/(jpeg|png|webp);base64,/i.test(preview.imageDataUrl)) {
             var img = document.createElement('img');
             img.className = 'mx-link-preview__img';
@@ -2923,11 +3008,14 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         body.className = 'mx-link-preview__body';
         var title = document.createElement('span');
         title.className = 'mx-link-preview__title';
-        title.textContent = preview.title || safeHost(preview.url);
+        title.textContent = preview.title || displayHost;
         body.appendChild(title);
         var domain = document.createElement('span');
         domain.className = 'mx-link-preview__domain';
-        domain.textContent = preview.siteName || safeHost(preview.url).replace(/^www\./, '');
+        var siteName = String(preview.siteName || '').trim();
+        domain.textContent = siteName && siteName.toLowerCase() !== displayHost.toLowerCase()
+            ? displayHost + ' · ' + siteName
+            : displayHost;
         body.appendChild(domain);
         if (preview.description) {
             var desc = document.createElement('span');
@@ -3025,6 +3113,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     }
 
     function fetchPreview(url) {
+        if (!previewsEnabled) return Promise.resolve(null);
         var cached = cachedPreview(url);
         if (cached !== undefined) return Promise.resolve(cached);
         if (inflight.has(url)) return inflight.get(url);
@@ -3062,8 +3151,13 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
             log('loaded host=' + safeHost(url) + ' provider=' + preview.provider + ' ms=' + (Date.now() - started) + ' img=' + (preview.imageDataUrl ? 1 : 0));
             return preview;
         }).catch(function(err) {
-            cacheSet(url, { status: 'failed', until: Date.now() + FAIL_TTL_MS });
-            log('failed host=' + safeHost(url) + ' reason=' + String(err).slice(0, 80));
+            var reason = String(err);
+            var transient = reason.indexOf('timed out') >= 0 || reason.indexOf('queue') >= 0;
+            cacheSet(url, {
+                status: 'failed',
+                until: Date.now() + (transient ? TRANSIENT_FAIL_TTL_MS : FAIL_TTL_MS)
+            });
+            log('failed host=' + safeHost(url) + ' reason=' + reason.slice(0, 80));
             return null;
         }).then(function(res) {
             inflight.delete(url);
@@ -3093,7 +3187,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     }
 
     function scanArticle(article) {
-        if (!article || article.nodeType !== 1 || !article.isConnected) return;
+        if (!previewsEnabled || !article || article.nodeType !== 1 || !article.isConnected) return;
         var now = Date.now();
         var settleMap = articleSettleMap(article);
         var pendingSet = articlePendingSet(article);
@@ -3108,10 +3202,11 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         var atts = article.querySelectorAll(SELECTOR_ATTACHMENT);
         for (var j = 0; j < atts.length; j++) {
             var att = atts[j];
-            if (att.closest(SELECTOR_CARD)) continue;
+            if (att.closest(SELECTOR_CARD) || !isAttachmentAnchor(att)) continue;
             var au = resolveExternalUrl(att.getAttribute('href') || '');
             if (au) candidates[au.href] = true;
         }
+        removeStaleCards(article, candidates);
         var waitMin = 0;
         function noteWait(ms) {
             var clamped = Math.max(50, Math.min(1100, ms));
@@ -3135,6 +3230,10 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
                 for (var h = 0; h < fallbackAnchors.length; h++) hideFallback(fallbackAnchors[h]);
                 return;
             }
+            // Neither a card nor a native rich preview remains for this URL:
+            // restore any anchor hidden for a now-gone card before waiting or
+            // retrying, so a failed refetch never leaves the original hidden.
+            restoreHiddenFallbacks(article, url);
             var att = findAttachment(article, url);
             if (att && !isFallbackAttachment(att, url)) return;
             var links = findPlainLinks(article, url);
@@ -3173,6 +3272,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     function scanAll() {
         scanTimer = null;
         scanTimerAt = 0;
+        if (!previewsEnabled) return;
         try {
             var articles = document.querySelectorAll(SELECTOR_ARTICLE);
             for (var i = 0; i < articles.length; i++) scanArticle(articles[i]);
@@ -3186,6 +3286,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     }
 
     function scheduleScan(delay) {
+        if (!previewsEnabled) return;
         var ms = typeof delay === 'number' && delay >= 0 ? delay : SCAN_DEBOUNCE_MS;
         var due = Date.now() + ms;
         if (scanTimer !== null) {
@@ -3197,6 +3298,31 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         scanTimer = setTimeout(scanAll, ms);
     }
 
+    function setLinkPreviewsEnabled(enabled) {
+        previewsEnabled = !!enabled;
+        if (scanTimer !== null) {
+            clearTimeout(scanTimer);
+            scanTimer = null;
+            scanTimerAt = 0;
+        }
+        if (previewsEnabled) {
+            scheduleScan(0);
+            return;
+        }
+        try {
+            var articles = document.querySelectorAll(SELECTOR_ARTICLE);
+            for (var i = 0; i < articles.length; i++) {
+                var cards = articles[i].querySelectorAll(SELECTOR_CARD);
+                for (var c = 0; c < cards.length; c++) {
+                    if (cards[c].parentElement) cards[c].parentElement.removeChild(cards[c]);
+                }
+                var hidden = articles[i].querySelectorAll('[data-mx-lp-hidden="1"]');
+                for (var h = 0; h < hidden.length; h++) restoreFallback(hidden[h]);
+            }
+        } catch(_) {}
+    }
+    window.__mxSetLinkPreviewsEnabled = setLinkPreviewsEnabled;
+
     function startObserver() {
         try {
             var obs = new MutationObserver(function(muts) {
@@ -3206,17 +3332,38 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
                         scheduleScan(SCAN_DEBOUNCE_MS);
                         return;
                     }
-                    if (m.type === 'attributes' && m.attributeName === 'data-mx-lp-hidden') {
-                        if (m.target.getAttribute('data-mx-lp-hidden') !== '1') {
-                            scheduleScan(SCAN_DEBOUNCE_MS);
-                            return;
+                    if (m.type === 'characterData') {
+                        var textParent = m.target && m.target.parentElement;
+                        if (textParent) {
+                            if (textParent.closest(SELECTOR_CARD)) continue;
+                            if (textParent.closest(SELECTOR_ARTICLE)) {
+                                scheduleScan(SCAN_DEBOUNCE_MS);
+                                return;
+                            }
+                        }
+                    }
+                    if (m.type === 'attributes') {
+                        if (m.attributeName === 'data-mx-lp-hidden') {
+                            if (m.target.getAttribute('data-mx-lp-hidden') !== '1') {
+                                scheduleScan(SCAN_DEBOUNCE_MS);
+                                return;
+                            }
+                        } else if (m.attributeName === 'href' || m.attributeName === 'aria-label') {
+                            if (m.target && typeof m.target.closest === 'function'
+                                    && !m.target.closest(SELECTOR_CARD)
+                                    && m.target.closest(SELECTOR_ARTICLE)) {
+                                scheduleScan(SCAN_DEBOUNCE_MS);
+                                return;
+                            }
                         }
                     }
                 }
             });
             obs.observe(document.documentElement || document, {
                 childList: true, subtree: true,
-                attributes: true, attributeFilter: ['data-mx-lp-hidden']
+                characterData: true,
+                attributes: true,
+                attributeFilter: ['data-mx-lp-hidden', 'href', 'aria-label']
             });
         } catch(e) {
             log('observer install failed');
@@ -3232,6 +3379,18 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     window.addEventListener('popstate', function() { scheduleScan(250); });
 })();
 "#;
+
+/// Returns the link-preview initialization script with the startup setting
+/// embedded as its initial enabled state. The script stays injected so the
+/// menu toggle can pause/resume it live; the Rust command also checks the
+/// persisted setting so a stale page cannot fetch after previews are disabled.
+fn build_link_preview_script(enabled: bool) -> String {
+    format!(
+        "window.__mxLinkPreviewsInitialEnabled = {};\n{}",
+        if enabled { "true" } else { "false" },
+        LINK_PREVIEW_SCRIPT
+    )
+}
 
 /// Overrides `window.open()` to intercept external links that Messenger opens
 /// in a new tab/window.  Messenger is a React SPA that calls `window.open()`
@@ -3351,6 +3510,11 @@ const WINDOW_OPEN_OVERRIDE_SCRIPT: &str = r#"
             openExternalFallback(urlStr, 'invoke threw: ' + e);
         }
     }
+
+    // Injected preview cards live in message articles and may point at
+    // allowlisted hosts such as docs.google.com. Their click listener needs
+    // the same open_external + link-shim fallback path used by external links.
+    window.__mxOpenExternal = openExternal;
 
     // -----------------------------------------------------------------------
     // 1. window.open() override
@@ -4968,6 +5132,9 @@ const LOGOUT_CLEAR_SCRIPT: &str = r#"
         try { sessionStorage.setItem('__mx_appearance', 'system'); } catch (e) {
             console.error('[MessengerX] Logout appearance reset failed:', e);
         }
+        try { sessionStorage.setItem('__mx_link_previews_enabled', '1'); } catch (e) {
+            console.error('[MessengerX] Logout link preview reset failed:', e);
+        }
         window.location.href = 'https://www.messenger.com';
     }
 })();
@@ -6364,6 +6531,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Build the appearance override script (overrides window.matchMedia so
     // that prefers-color-scheme queries return the forced mode).
     let appearance_script = build_appearance_script(&settings.appearance);
+    let link_preview_script = build_link_preview_script(settings.link_previews_enabled);
 
     // ------------------------------------------------------------------
     // 4. Build the main window programmatically.
@@ -6406,7 +6574,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .initialization_script(CALL_COMPAT_SCRIPT)
         .initialization_script(CALL_BUTTON_UNLOCK_SCRIPT)
         .initialization_script(WINDOW_OPEN_OVERRIDE_SCRIPT)
-        .initialization_script(LINK_PREVIEW_SCRIPT);
+        .initialization_script(&link_preview_script);
 
     // On Linux, inject the Visibility API shim so that Rust can push the real
     // focus state and Messenger correctly fires desktop notifications when the
@@ -7828,6 +7996,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 .checked(settings.auto_update)
                 .build(app)?;
 
+        let link_previews_item =
+            CheckMenuItemBuilder::with_id("link_previews_enabled", &tr.settings_link_previews)
+                .checked(settings.link_previews_enabled)
+                .build(app)?;
+
         // Action items
         let check_update_item =
             MenuItemBuilder::with_id("check_update", &tr.settings_check_update).build(app)?;
@@ -7866,6 +8039,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .item(&autostart_item)
             .item(&start_minimized_item)
             .item(&auto_update_item)
+            .item(&link_previews_item)
             .item(&sep5)
             .item(&check_update_item)
             .item(&view_logs_item)
@@ -7886,6 +8060,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let autostart_c = autostart_item.clone();
         let start_minimized_c = start_minimized_item.clone();
         let auto_update_c = auto_update_item.clone();
+        let link_previews_c = link_previews_item.clone();
         let zoom_checks_c = zoom_checks.clone();
         let appearance_system_c = appearance_system_item.clone();
         let appearance_dark_c = appearance_dark_item.clone();
@@ -8032,6 +8207,30 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                                 services::auth::load_settings(handle).unwrap_or_default();
                             s.auto_update = checked;
                             let _ = services::auth::save_settings(handle, &s);
+                        }
+                    }
+
+                    // ---- Toggle: automatic link previews ----
+                    "link_previews_enabled" => {
+                        if let Ok(checked) = link_previews_c.is_checked() {
+                            let mut s =
+                                services::auth::load_settings(handle).unwrap_or_default();
+                            s.link_previews_enabled = checked;
+                            let _ = services::auth::save_settings(handle, &s);
+                            if let Some(wv) = handle.get_webview_window("main") {
+                                let stored = if checked { "1" } else { "0" };
+                                let enabled = if checked { "true" } else { "false" };
+                                let script = format!(
+                                    "try{{sessionStorage.setItem('__mx_link_previews_enabled','{stored}');}}catch(_){{}}\
+                                     if (typeof window.__mxSetLinkPreviewsEnabled === 'function') {{\
+                                     window.__mxSetLinkPreviewsEnabled({enabled});}}"
+                                );
+                                if let Err(e) = wv.eval(&script) {
+                                    log::warn!(
+                                        "[MessengerX][LinkPreview] toggle eval failed: {e}"
+                                    );
+                                }
+                            }
                         }
                     }
 
@@ -8230,6 +8429,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = notification_sound_c.set_checked(defaults.notification_sound);
                         let _ = start_minimized_c.set_checked(defaults.start_minimized);
                         let _ = auto_update_c.set_checked(defaults.auto_update);
+                        let _ = link_previews_c.set_checked(defaults.link_previews_enabled);
 
                         // Reset zoom to 100 %.
                         for zitem in &zoom_checks_c {
@@ -8380,6 +8580,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 .checked(settings.auto_update)
                 .build(app)?;
 
+        let link_previews_item =
+            CheckMenuItemBuilder::with_id("link_previews_enabled", &tr.settings_link_previews)
+                .checked(settings.link_previews_enabled)
+                .build(app)?;
+
         let check_update_item =
             MenuItemBuilder::with_id("check_update", &tr.settings_check_update).build(app)?;
 
@@ -8429,6 +8634,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .item(&autostart_item)
             .item(&start_minimized_item)
             .item(&auto_update_item)
+            .item(&link_previews_item)
             .item(&check_update_item)
             .item(&sep6)
             .item(&view_logs_item)
@@ -8466,6 +8672,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let autostart_c = autostart_item.clone();
         let start_minimized_c = start_minimized_item.clone();
         let auto_update_c = auto_update_item.clone();
+        let link_previews_c = link_previews_item.clone();
         let zoom_checks_c = zoom_checks.clone();
         let appearance_system_c = appearance_system_item.clone();
         let appearance_dark_c = appearance_dark_item.clone();
@@ -8583,6 +8790,27 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                         let mut s = services::auth::load_settings(&h).unwrap_or_default();
                         s.auto_update = checked;
                         let _ = services::auth::save_settings(&h, &s);
+                    }
+                }
+
+                // ---- Toggle: automatic link previews ----
+                "link_previews_enabled" => {
+                    if let Ok(checked) = link_previews_c.is_checked() {
+                        let mut s = services::auth::load_settings(&h).unwrap_or_default();
+                        s.link_previews_enabled = checked;
+                        let _ = services::auth::save_settings(&h, &s);
+                        if let Some(wv) = h.get_webview_window("main") {
+                            let stored = if checked { "1" } else { "0" };
+                            let enabled = if checked { "true" } else { "false" };
+                            let script = format!(
+                                "try{{sessionStorage.setItem('__mx_link_previews_enabled','{stored}');}}catch(_){{}}\
+                                 if (typeof window.__mxSetLinkPreviewsEnabled === 'function') {{\
+                                 window.__mxSetLinkPreviewsEnabled({enabled});}}"
+                            );
+                            if let Err(e) = wv.eval(&script) {
+                                log::warn!("[MessengerX][LinkPreview] toggle eval failed: {e}");
+                            }
+                        }
                     }
                 }
 
@@ -8746,6 +8974,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = notification_sound_c.set_checked(defaults.notification_sound);
                     let _ = start_minimized_c.set_checked(defaults.start_minimized);
                     let _ = auto_update_c.set_checked(defaults.auto_update);
+                    let _ = link_previews_c.set_checked(defaults.link_previews_enabled);
 
                     // Reset zoom to 100 %.
                     for zitem in &zoom_checks_c {
@@ -8947,10 +9176,19 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let link_preview_script_label = if settings.link_previews_enabled {
+        ",linkPreview"
+    } else {
+        ""
+    };
+    let scripts_summary = format!(
+        "notif,unread,diag,audio,mediaErr,mediaLoad,dragDrop,gifDebug,consoleErr,network,websocket,perf,offline,zoom,scroll,appearance,call,callUnlock,windowOpen{}",
+        link_preview_script_label
+    );
     log::info!(
         "[MessengerX][Boot] setup_app complete (t={}ms) scripts=\"{}\" zoom={} appearance={:?} online={}",
         setup_started.elapsed().as_millis(),
-        "notif,unread,diag,audio,mediaErr,mediaLoad,dragDrop,gifDebug,consoleErr,network,websocket,perf,offline,zoom,scroll,appearance,call,callUnlock,windowOpen,linkPreview",
+        scripts_summary,
         zoom_level,
         settings.appearance,
         is_online
@@ -10229,13 +10467,40 @@ mod tests {
     }
 
     mod link_preview_script {
-        use super::super::LINK_PREVIEW_SCRIPT;
+        use super::super::{
+            build_link_preview_script, LINK_PREVIEW_SCRIPT, WINDOW_OPEN_OVERRIDE_SCRIPT,
+        };
 
         #[test]
         fn scopes_to_message_articles_and_ignores_internal_hosts() {
             assert!(LINK_PREVIEW_SCRIPT.contains("var SELECTOR_ARTICLE = '[role=\"article\"]';"));
-            assert!(LINK_PREVIEW_SCRIPT
-                .contains("var SELECTOR_ATTACHMENT = 'a[aria-label^=\"Open attachment\"]';"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("var SELECTOR_ATTACHMENT = 'a[href][aria-label]';")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("var ATTACHMENT_LABEL_PREFIXES = ["));
+            for localized_prefix in [
+                "'open attachment'",
+                "'otevřít přílohu'",
+                "'anhang öffnen'",
+                "'ouvrir la pièce jointe'",
+                "'abrir archivo adjunto'",
+            ] {
+                assert!(
+                    LINK_PREVIEW_SCRIPT.contains(localized_prefix),
+                    "missing localized attachment prefix {localized_prefix}"
+                );
+            }
+            // All attachment lookups filter through the locale-aware predicate.
+            assert_eq!(
+                LINK_PREVIEW_SCRIPT
+                    .matches("!isAttachmentAnchor(a)")
+                    .count(),
+                4
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("!isAttachmentAnchor(att)"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("label.indexOf(ATTACHMENT_LABEL_PREFIXES[i]) === 0")
+            );
             assert!(LINK_PREVIEW_SCRIPT.contains("'messenger.com'"));
             assert!(LINK_PREVIEW_SCRIPT.contains("'facebook.com'"));
             assert!(LINK_PREVIEW_SCRIPT.contains("'fbcdn.net'"));
@@ -10319,10 +10584,27 @@ mod tests {
             assert!(LINK_PREVIEW_SCRIPT
                 .contains("if (fallback.getAttribute('data-mx-lp-hidden') !== '1') {"));
             // Observer watches the hidden attribute so React stripping it
-            // triggers a reconciliation scan.
-            assert!(LINK_PREVIEW_SCRIPT.contains("attributeFilter: ['data-mx-lp-hidden']"));
+            // triggers a reconciliation scan, plus in-place attachment
+            // text/href/aria-label changes inside message articles.
             assert!(LINK_PREVIEW_SCRIPT
-                .contains("m.type === 'attributes' && m.attributeName === 'data-mx-lp-hidden'"));
+                .contains("attributeFilter: ['data-mx-lp-hidden', 'href', 'aria-label']"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("characterData: true"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("m.type === 'characterData'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("m.attributeName === 'data-mx-lp-hidden'"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("m.attributeName === 'href' || m.attributeName === 'aria-label'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("textParent.closest(SELECTOR_ARTICLE)"));
+            // Stale cards are removed when a message edit replaces its links.
+            assert!(LINK_PREVIEW_SCRIPT.contains("function removeStaleCards(article, candidates)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("Object.prototype.hasOwnProperty.call(candidates, cardUrl)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("removeStaleCards(article, candidates);"));
+            // When neither a card nor a native rich preview remains, hidden
+            // fallback anchors are restored before waiting/retrying.
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("function restoreHiddenFallbacks(article, urlStr)")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("restoreHiddenFallbacks(article, url);"));
         }
 
         #[test]
@@ -10337,14 +10619,29 @@ mod tests {
             assert!(LINK_PREVIEW_SCRIPT
                 .contains("/^data:image\\/(jpeg|png|webp);base64,/i.test(preview.imageDataUrl)"));
             assert!(LINK_PREVIEW_SCRIPT
-                .contains("title.textContent = preview.title || safeHost(preview.url);"));
+                .contains("var displayHost = safeHost(preview.url).replace(/^www\\./, '');"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("title.textContent = preview.title || displayHost;")
+            );
+            // Never let a page-supplied siteName replace the real hostname.
             assert!(LINK_PREVIEW_SCRIPT.contains(
-                "domain.textContent = preview.siteName || safeHost(preview.url).replace(/^www\\./, '');"
+                "domain.textContent = siteName && siteName.toLowerCase() !== displayHost.toLowerCase()"
             ));
+            assert!(LINK_PREVIEW_SCRIPT.contains("? displayHost + ' · ' + siteName"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("domain.textContent = preview.siteName ||"));
             assert!(LINK_PREVIEW_SCRIPT.contains("desc.textContent = preview.description;"));
             assert!(LINK_PREVIEW_SCRIPT.contains("MAX_PREVIEWS_PER_MESSAGE = 3"));
             assert!(LINK_PREVIEW_SCRIPT.contains("SETTLE_MS = 1000"));
             assert!(!LINK_PREVIEW_SCRIPT.contains("innerHTML"));
+            // Preview cards route clicks through open_external + link-shim
+            // fallback, so allowlisted hosts (docs.google.com) open externally.
+            assert!(WINDOW_OPEN_OVERRIDE_SCRIPT.contains("window.__mxOpenExternal = openExternal;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("link.addEventListener('click', function(e) {"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("window.__mxOpenExternal(dest)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("openCardExternalFallback(dest)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("invoke('open_external', { url: urlStr })"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("'https://l.facebook.com/l.php?u=' + encodeURIComponent(urlStr)"));
         }
 
         #[test]
@@ -10372,6 +10669,9 @@ mod tests {
             assert!(LINK_PREVIEW_SCRIPT.contains("rel = 'noreferrer noopener nofollow'"));
             assert!(LINK_PREVIEW_SCRIPT.contains("SUCCESS_TTL_MS = 30 * 60 * 1000"));
             assert!(LINK_PREVIEW_SCRIPT.contains("FAIL_TTL_MS = 5 * 60 * 1000"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("TRANSIENT_FAIL_TTL_MS = 15 * 1000"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("reason.indexOf('timed out') >= 0 || reason.indexOf('queue') >= 0"));
             assert!(LINK_PREVIEW_SCRIPT.contains("inflight.has(url)"));
             // findBubble must return the NEAREST ancestor with background or
             // border radius instead of overwriting with outer ancestors.
@@ -10468,8 +10768,38 @@ mod tests {
         #[test]
         fn script_is_wired_into_main_window_and_log_summary() {
             const SOURCE: &str = include_str!("lib.rs");
-            assert!(SOURCE.contains(".initialization_script(LINK_PREVIEW_SCRIPT)"));
-            assert!(SOURCE.contains("windowOpen,linkPreview"));
+            assert!(SOURCE.contains(
+                "let link_preview_script = build_link_preview_script(settings.link_previews_enabled);"
+            ));
+            assert!(SOURCE.contains(".initialization_script(&link_preview_script);"));
+            assert!(SOURCE.contains("link_preview_script_label"));
+            assert!(SOURCE.contains(",linkPreview"));
+            assert!(SOURCE.contains("\"link_previews_enabled\" =>"));
+        }
+
+        #[test]
+        fn link_preview_script_respects_privacy_toggle() {
+            let enabled = build_link_preview_script(true);
+            assert!(enabled.contains("window.__mxLinkPreviewsInitialEnabled = true;"));
+            assert!(enabled.ends_with(LINK_PREVIEW_SCRIPT));
+            let disabled = build_link_preview_script(false);
+            assert!(disabled.contains("window.__mxLinkPreviewsInitialEnabled = false;"));
+            assert!(disabled.ends_with(LINK_PREVIEW_SCRIPT));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "var previewsEnabled = window.__mxLinkPreviewsInitialEnabled !== false;"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("sessionStorage.getItem('__mx_link_previews_enabled')"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function setLinkPreviewsEnabled(enabled)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("window.__mxSetLinkPreviewsEnabled = setLinkPreviewsEnabled;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (!previewsEnabled) return;"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("if (!previewsEnabled) return Promise.resolve(null);")
+            );
+            const SOURCE: &str = include_str!("lib.rs");
+            assert!(SOURCE.contains("window.__mxSetLinkPreviewsEnabled({enabled});"));
+            assert!(SOURCE.contains("setLinkPreviewsEnabled"));
         }
     }
 
