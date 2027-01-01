@@ -2885,13 +2885,18 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         style.id = 'mx-link-preview-style';
         style.textContent = [
             '[data-mx-lp-hidden="1"]{display:none!important;}',
-            '.mx-link-preview{display:flex!important;gap:10px;align-items:stretch;margin-top:8px;padding:8px;border-radius:10px;background:rgba(128,128,128,.14);color:inherit;text-decoration:none;max-width:100%;box-sizing:border-box;overflow:hidden;font-family:inherit;}',
-            '.mx-link-preview:hover{background:rgba(128,128,128,.22);}',
-            '.mx-link-preview__img{width:96px;height:72px;object-fit:cover;border-radius:6px;flex:0 0 auto;background:rgba(128,128,128,.2);}',
+            '.mx-link-preview{display:flex!important;gap:10px;align-items:stretch;margin-top:8px;padding:8px;border-radius:10px;background:rgba(0,0,0,.06);color:#1c1e21;text-decoration:none;max-width:100%;box-sizing:border-box;overflow:hidden;font-family:inherit;}',
+            '.mx-link-preview:hover{background:rgba(0,0,0,.10);}',
+            '.mx-link-preview__img{width:96px;height:72px;object-fit:cover;border-radius:6px;flex:0 0 auto;background:rgba(0,0,0,.08);}',
             '.mx-link-preview__body{min-width:0;display:flex;flex-direction:column;justify-content:center;gap:2px;}',
             '.mx-link-preview__title{font-size:13px;font-weight:600;line-height:1.25;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word;}',
-            '.mx-link-preview__domain{font-size:11px;opacity:.7;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
-            '.mx-link-preview__desc{font-size:12px;opacity:.8;line-height:1.25;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;}'
+            '.mx-link-preview__domain,.mx-link-preview__desc{color:rgba(28,30,33,.62);}',
+            '.mx-link-preview__domain{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+            '.mx-link-preview__desc{font-size:12px;line-height:1.25;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;}',
+            '.__fb-dark-mode .mx-link-preview{background:rgba(255,255,255,.10);color:#f0f2f5;}',
+            '.__fb-dark-mode .mx-link-preview:hover{background:rgba(255,255,255,.16);}',
+            '.__fb-dark-mode .mx-link-preview__img{background:rgba(255,255,255,.10);}',
+            '.__fb-dark-mode .mx-link-preview__domain,.__fb-dark-mode .mx-link-preview__desc{color:rgba(240,242,245,.72);}'
         ].join('');
         (document.head || document.documentElement).appendChild(style);
     }
@@ -10340,6 +10345,25 @@ mod tests {
             assert!(LINK_PREVIEW_SCRIPT.contains("MAX_PREVIEWS_PER_MESSAGE = 3"));
             assert!(LINK_PREVIEW_SCRIPT.contains("SETTLE_MS = 1000"));
             assert!(!LINK_PREVIEW_SCRIPT.contains("innerHTML"));
+        }
+
+        #[test]
+        fn card_styles_respect_light_and_dark_theme() {
+            // Explicit palette instead of color:inherit — the card can be
+            // attached outside Messenger's colored text span and otherwise
+            // inherits dark text on the dark theme card background.
+            assert!(LINK_PREVIEW_SCRIPT.contains("background:rgba(0,0,0,.06);color:#1c1e21;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                ".__fb-dark-mode .mx-link-preview{background:rgba(255,255,255,.10);color:#f0f2f5;}"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                ".__fb-dark-mode .mx-link-preview:hover{background:rgba(255,255,255,.16);}"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                ".__fb-dark-mode .mx-link-preview__domain,.__fb-dark-mode .mx-link-preview__desc{color:rgba(240,242,245,.72);}"
+            ));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("color:inherit"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("opacity:.7"));
         }
 
         #[test]
