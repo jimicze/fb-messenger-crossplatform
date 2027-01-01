@@ -2138,13 +2138,34 @@ fn build_offline_snapshot_inject(snapshot_html: &str, banner_text: &str) -> Stri
 /// is intentionally NOT set to none on these platforms because persistent
 /// scrollbars are part of the expected UI on those OSes.
 fn build_scrollbar_fix_script(is_macos: bool) -> String {
-    // On macOS: hide the native overlay scrollbar so it cannot reveal the
-    // gradient chat-theme background behind it.
-    // On other platforms: keep the scrollbar but style it neutral grey.
-    let scrollbar_width_rule = if is_macos {
-        "scrollbar-width: none !important;"
+    // macOS: leave native overlay scrollbars untouched. The opaque message
+    // viewport surface below covers the chat-theme gradient that previously
+    // bled through the transparent track; keeping `scrollbar-width:none` on
+    // every element also coincides with WKWebView blank-tile/repaint glitches
+    // while scrolling E2EE history, so try the standard scrollbar path.
+    // Other platforms: keep the neutral grey custom scrollbar styling.
+    let scrollbar_css = if is_macos {
+        String::new()
     } else {
-        "scrollbar-color: rgba(128,128,128,0.5) transparent !important;"
+        r#"
+            /* MessengerX — neutral scrollbar styling (Windows/Linux). */
+            *:not(#__msrx__):not(#__msrx__),
+            *:not(#__msrx__):not(#__msrx__)::before,
+            *:not(#__msrx__):not(#__msrx__)::after {
+                scrollbar-color: rgba(128, 128, 128, 0.5) transparent !important;
+            }
+            ::-webkit-scrollbar { width: 8px; height: 8px; }
+            ::-webkit-scrollbar-track { background: transparent !important; }
+            ::-webkit-scrollbar-thumb {
+                background: rgba(128, 128, 128, 0.45) !important;
+                border-radius: 4px;
+            }
+            ::-webkit-scrollbar-thumb:hover {
+                background: rgba(128, 128, 128, 0.65) !important;
+            }
+            ::-webkit-scrollbar-corner { background: transparent !important; }
+        "#
+        .to_string()
     };
 
     format!(
@@ -2155,30 +2176,7 @@ fn build_scrollbar_fix_script(is_macos: bool) -> String {
         var style = document.createElement('style');
         style.id = STYLE_ID;
         style.textContent = `
-            /* MessengerX — scrollbar fix.
-             *
-             * macOS: scrollbar-width:none hides the transparent overlay
-             *   scrollbar so the chat-theme gradient behind it is invisible.
-             * Win/Linux: neutral grey scrollbar-color instead of theme accent.
-             * Specificity 2,0,0 beats any Messenger class selector chain.
-             */
-            *:not(#__msrx__):not(#__msrx__),
-            *:not(#__msrx__):not(#__msrx__)::before,
-            *:not(#__msrx__):not(#__msrx__)::after {{
-                {scrollbar_width_rule}
-            }}
-
-            /* Chromium-based WebViews (Windows WebView2, Linux WebKitGTK). */
-            ::-webkit-scrollbar {{ width: 8px; height: 8px; }}
-            ::-webkit-scrollbar-track {{ background: transparent !important; }}
-            ::-webkit-scrollbar-thumb {{
-                background: rgba(128, 128, 128, 0.45) !important;
-                border-radius: 4px;
-            }}
-            ::-webkit-scrollbar-thumb:hover {{
-                background: rgba(128, 128, 128, 0.65) !important;
-            }}
-            ::-webkit-scrollbar-corner {{ background: transparent !important; }}
+            {scrollbar_css}
 
             /* Chat viewport surface (macOS WKWebView E2EE scroll repaint):
              * Messenger's chat-theme root paints a full-pane purple→blue
@@ -2249,7 +2247,7 @@ fn build_scrollbar_fix_script(is_macos: bool) -> String {
     }}
 }})();
 "#,
-        scrollbar_width_rule = scrollbar_width_rule
+        scrollbar_css = scrollbar_css
     )
 }
 
@@ -10508,6 +10506,12 @@ mod tests {
                     !script.contains("[style*=\"--chat-outgoing-message-background-gradient\"]")
                 );
             }
+            let macos = build_scrollbar_fix_script(true);
+            assert!(!macos.contains("scrollbar-width"));
+            assert!(!macos.contains("::-webkit-scrollbar"));
+            let other = build_scrollbar_fix_script(false);
+            assert!(other.contains("scrollbar-color"));
+            assert!(other.contains("::-webkit-scrollbar"));
         }
     }
 
