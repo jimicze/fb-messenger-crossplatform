@@ -144,12 +144,43 @@ impl ContentKind {
 
 static FETCH_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
 
+fn previews_disabled_error() -> String {
+    "link previews disabled".to_string()
+}
+
+/// Run `future` while polling the opt-out guard every 100 ms. Dropping the
+/// pinned future on disable cancels in-flight HTTP requests/reads promptly.
+async fn run_while_enabled<F, Fut, T>(is_enabled: &F, future: Fut) -> Result<T, String>
+where
+    F: Fn() -> bool + Send + Sync,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    tokio::pin!(future);
+    loop {
+        if !is_enabled() {
+            return Err(previews_disabled_error());
+        }
+        tokio::select! {
+            result = &mut future => return result,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
 /// Fetch oEmbed or Open Graph metadata for a URL.
 ///
 /// Waiting in the concurrency queue is bounded separately (`QUEUE_TIMEOUT`)
 /// from the actual fetch budget (`FETCH_TIMEOUT`), so a queued request never
-/// loses its network/parse deadline before it starts.
-pub async fn fetch_link_preview(raw_url: &str) -> Result<LinkPreview, String> {
+/// loses its network/parse deadline before it starts. `is_enabled` is
+/// rechecked after queueing and before every request/redirect/thumbnail step
+/// so disabling previews stops outstanding work from contacting remote hosts.
+pub async fn fetch_link_preview<F>(raw_url: &str, is_enabled: F) -> Result<LinkPreview, String>
+where
+    F: Fn() -> bool + Send + Sync,
+{
+    if !is_enabled() {
+        return Err(previews_disabled_error());
+    }
     let permit = tokio::time::timeout(
         QUEUE_TIMEOUT,
         FETCH_SEMAPHORE
@@ -160,38 +191,71 @@ pub async fn fetch_link_preview(raw_url: &str) -> Result<LinkPreview, String> {
     .map_err(|_| "preview fetch queue timed out".to_string())?
     .map_err(|_| "preview fetch unavailable".to_string())?;
     let _permit = permit;
+    if !is_enabled() {
+        return Err(previews_disabled_error());
+    }
     let deadline = tokio::time::Instant::now() + FETCH_TIMEOUT;
-    tokio::time::timeout_at(deadline, fetch_link_preview_inner(raw_url, deadline))
-        .await
-        .map_err(|_| "preview fetch timed out".to_string())?
+    tokio::time::timeout_at(
+        deadline,
+        run_while_enabled(
+            &is_enabled,
+            fetch_link_preview_inner(raw_url, deadline, &is_enabled),
+        ),
+    )
+    .await
+    .map_err(|_| "preview fetch timed out".to_string())?
 }
 
-async fn fetch_link_preview_inner(
+async fn fetch_link_preview_inner<F>(
     raw_url: &str,
     deadline: tokio::time::Instant,
-) -> Result<LinkPreview, String> {
+    is_enabled: &F,
+) -> Result<LinkPreview, String>
+where
+    F: Fn() -> bool + Send + Sync,
+{
     let url = validate_public_url(raw_url)?;
-    if let Some(preview) = fetch_oembed(&url, deadline).await {
+    if !is_enabled() {
+        return Err(previews_disabled_error());
+    }
+    if let Some(preview) = fetch_oembed(&url, deadline, is_enabled).await {
+        if !is_enabled() {
+            return Err(previews_disabled_error());
+        }
         return Ok(preview);
     }
-    fetch_opengraph(&url, deadline).await
+    if !is_enabled() {
+        return Err(previews_disabled_error());
+    }
+    fetch_opengraph(&url, deadline, is_enabled).await
 }
 
-async fn fetch_oembed(url: &Url, deadline: tokio::time::Instant) -> Option<LinkPreview> {
+async fn fetch_oembed<F>(
+    url: &Url,
+    deadline: tokio::time::Instant,
+    is_enabled: &F,
+) -> Option<LinkPreview>
+where
+    F: Fn() -> bool + Send + Sync,
+{
     let provider = oembed_provider_for(url)?;
     let endpoint = Url::parse(&build_oembed_url(provider, url)).ok()?;
-    let (_final_url, _ct, bytes) = get_limited(endpoint, MAX_JSON_BYTES, ContentKind::Json)
-        .await
-        .ok()?;
+    let (_final_url, _ct, bytes) =
+        get_limited(endpoint, MAX_JSON_BYTES, ContentKind::Json, is_enabled)
+            .await
+            .ok()?;
     let json: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let meta = parse_oembed_meta(&json)?;
     let image_data_url = match meta.thumbnail_url.as_deref() {
         Some(raw) => match Url::parse(raw) {
-            Ok(image_url) => fetch_image_before(deadline, image_url).await,
+            Ok(image_url) => fetch_image_before(deadline, image_url, is_enabled).await,
             Err(_) => None,
         },
         None => None,
     };
+    if !is_enabled() {
+        return None;
+    }
     let provider_name = format!("{}_oembed", provider.name());
     log::debug!(
         "[LinkPreview] provider={} host={}",
@@ -210,10 +274,20 @@ async fn fetch_oembed(url: &Url, deadline: tokio::time::Instant) -> Option<LinkP
     })
 }
 
-async fn fetch_opengraph(url: &Url, deadline: tokio::time::Instant) -> Result<LinkPreview, String> {
-    let (final_url, _ct, bytes) =
-        get_limited(url.clone(), MAX_HTML_BYTES, ContentKind::Html).await?;
-    let html = String::from_utf8_lossy(&bytes);
+async fn fetch_opengraph<F>(
+    url: &Url,
+    deadline: tokio::time::Instant,
+    is_enabled: &F,
+) -> Result<LinkPreview, String>
+where
+    F: Fn() -> bool + Send + Sync,
+{
+    let (final_url, content_type, bytes) =
+        get_limited(url.clone(), MAX_HTML_BYTES, ContentKind::Html, is_enabled).await?;
+    if !is_enabled() {
+        return Err(previews_disabled_error());
+    }
+    let html = decode_html(&bytes, &content_type);
     let meta = parse_html_meta(&html);
     let has_text_metadata =
         meta.title.is_some() || meta.description.is_some() || meta.site_name.is_some();
@@ -234,11 +308,14 @@ async fn fetch_opengraph(url: &Url, deadline: tokio::time::Instant) -> Result<Li
         .unwrap_or(fallback_host);
     let image_data_url = match meta.image.as_deref() {
         Some(raw) => match final_url.join(raw) {
-            Ok(image_url) => fetch_image_before(deadline, image_url).await,
+            Ok(image_url) => fetch_image_before(deadline, image_url, is_enabled).await,
             Err(_) => None,
         },
         None => None,
     };
+    if !is_enabled() {
+        return Err(previews_disabled_error());
+    }
     let provider = opengraph_provider(has_text_metadata, image_data_url.is_some());
     log::debug!(
         "[LinkPreview] provider={} host={}",
@@ -277,19 +354,36 @@ fn thumbnail_budget(remaining: Duration) -> Option<Duration> {
         .filter(|budget| !budget.is_zero())
 }
 
-async fn fetch_image_before(deadline: tokio::time::Instant, url: Url) -> Option<String> {
+async fn fetch_image_before<F>(
+    deadline: tokio::time::Instant,
+    url: Url,
+    is_enabled: &F,
+) -> Option<String>
+where
+    F: Fn() -> bool + Send + Sync,
+{
+    if !is_enabled() {
+        return None;
+    }
     let remaining = deadline.checked_duration_since(tokio::time::Instant::now())?;
     let budget = thumbnail_budget(remaining)?;
-    tokio::time::timeout(budget, fetch_image_data_url(url))
+    tokio::time::timeout(budget, fetch_image_data_url(url, is_enabled))
         .await
         .ok()
         .flatten()
 }
 
-async fn fetch_image_data_url(url: Url) -> Option<String> {
-    let (_final_url, content_type, bytes) = get_limited(url, MAX_IMAGE_BYTES, ContentKind::Image)
-        .await
-        .ok()?;
+async fn fetch_image_data_url<F>(url: Url, is_enabled: &F) -> Option<String>
+where
+    F: Fn() -> bool + Send + Sync,
+{
+    let (_final_url, content_type, bytes) =
+        get_limited(url, MAX_IMAGE_BYTES, ContentKind::Image, is_enabled)
+            .await
+            .ok()?;
+    if !is_enabled() {
+        return None;
+    }
     let mime = accepted_image_mime(&content_type, &bytes)?;
     Some(format!(
         "data:{mime};base64,{}",
@@ -560,14 +654,21 @@ fn content_length_allowed(len: Option<u64>, max_bytes: usize) -> bool {
     }
 }
 
-async fn get_limited(
+async fn get_limited<F>(
     start: Url,
     max_bytes: usize,
     kind: ContentKind,
-) -> Result<(Url, String, Vec<u8>), String> {
+    is_enabled: &F,
+) -> Result<(Url, String, Vec<u8>), String>
+where
+    F: Fn() -> bool + Send + Sync,
+{
     let client = client()?;
     let mut current = validate_public_url(start.as_str())?;
     for _ in 0..=MAX_REDIRECTS {
+        if !is_enabled() {
+            return Err(previews_disabled_error());
+        }
         let resp = client
             .get(current.clone())
             .header(reqwest::header::ACCEPT, kind.accept_header())
@@ -583,6 +684,9 @@ async fn get_limited(
                 };
                 format!("request failed: {reason}")
             })?;
+        if !is_enabled() {
+            return Err(previews_disabled_error());
+        }
         let status = resp.status();
         if status.is_redirection() {
             let location = resp
@@ -608,7 +712,10 @@ async fn get_limited(
         if !kind.allows_truncation() && !content_length_allowed(resp.content_length(), max_bytes) {
             return Err("response too large".to_string());
         }
-        let bytes = read_limited(resp, max_bytes, kind.allows_truncation()).await?;
+        let bytes = read_limited(resp, max_bytes, kind.allows_truncation(), is_enabled).await?;
+        if !is_enabled() {
+            return Err(previews_disabled_error());
+        }
         return Ok((current, content_type, bytes));
     }
     Err("too many redirects".to_string())
@@ -637,18 +744,47 @@ fn read_capped_chunk(
     Ok(false)
 }
 
-async fn read_limited(
+/// HTML responses can stop as soon as the cap is exactly filled; strict
+/// JSON/image reads keep waiting so an over-cap chunk is still rejected.
+fn reached_truncation_cap(len: usize, max_bytes: usize, allow_truncation: bool) -> bool {
+    allow_truncation && len >= max_bytes
+}
+
+fn body_read_error_message(is_timeout: bool) -> &'static str {
+    if is_timeout {
+        "body read timed out"
+    } else {
+        "body read failed"
+    }
+}
+
+async fn read_limited<F>(
     mut resp: reqwest::Response,
     max_bytes: usize,
     allow_truncation: bool,
-) -> Result<Vec<u8>, String> {
+    is_enabled: &F,
+) -> Result<Vec<u8>, String>
+where
+    F: Fn() -> bool + Send + Sync,
+{
     let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|_| "body read failed".to_string())?
-    {
+    loop {
+        if !is_enabled() {
+            return Err(previews_disabled_error());
+        }
+        let next_chunk = resp.chunk().await;
+        if !is_enabled() {
+            return Err(previews_disabled_error());
+        }
+        let Some(chunk) =
+            next_chunk.map_err(|e| body_read_error_message(e.is_timeout()).to_string())?
+        else {
+            break;
+        };
         if read_capped_chunk(&mut out, &chunk, max_bytes, allow_truncation)? {
+            break;
+        }
+        if reached_truncation_cap(out.len(), max_bytes, allow_truncation) {
             break;
         }
     }
@@ -816,6 +952,93 @@ fn find_tag_end(html: &str, start: usize) -> Option<usize> {
     None
 }
 
+fn charset_from_content_type(content_type: &str) -> Option<String> {
+    for part in content_type.split(';').skip(1) {
+        let part = part.trim();
+        if part.len() >= 8 && part[..8].eq_ignore_ascii_case("charset=") {
+            let value = part[8..].trim().trim_matches('"').trim_matches('\'').trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Sniff `<meta charset>` / `<meta http-equiv="content-type">` from the head.
+fn extract_charset_from_html(bytes: &[u8]) -> Option<String> {
+    const SNIFF_LEN: usize = 4096;
+    let head = &bytes[..bytes.len().min(SNIFF_LEN)];
+    let text = String::from_utf8_lossy(head);
+    let lower = text.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("<meta") {
+        let start = pos + rel;
+        let after = start + 5;
+        if after < lower.len()
+            && (lower.as_bytes()[after].is_ascii_alphanumeric() || lower.as_bytes()[after] == b'-')
+        {
+            pos = after;
+            continue;
+        }
+        let Some(end) = find_tag_end(&text, start) else {
+            break;
+        };
+        let tag = &text[start + 1..end];
+        let attrs = parse_html_attrs(tag);
+        if let Some((_, value)) = attrs.iter().find(|(k, _)| k == "charset") {
+            let label = value.trim().trim_matches('"').trim_matches('\'').trim();
+            if !label.is_empty() {
+                return Some(label.to_string());
+            }
+        }
+        let is_content_type = attrs
+            .iter()
+            .find(|(k, _)| k == "http-equiv")
+            .map(|(_, v)| v.trim().eq_ignore_ascii_case("content-type"))
+            .unwrap_or(false);
+        if is_content_type {
+            if let Some((_, content)) = attrs.iter().find(|(k, _)| k == "content") {
+                if let Some(label) = charset_from_content_type(content) {
+                    return Some(label);
+                }
+            }
+        }
+        pos = end + 1;
+        if pos >= lower.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn decode_html(bytes: &[u8], content_type: &str) -> String {
+    let label =
+        charset_from_content_type(content_type).or_else(|| extract_charset_from_html(bytes));
+    let encoding = label
+        .as_deref()
+        .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let (decoded, _, _) = encoding.decode(bytes);
+    decoded.into_owned()
+}
+
+fn raw_text_tag_name(trimmed: &str) -> Option<&'static str> {
+    for name in [
+        "script", "style", "textarea", "xmp", "iframe", "noembed", "noframes",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(name) {
+            if rest.is_empty()
+                || rest.as_bytes()[0].is_ascii_whitespace()
+                || rest.as_bytes()[0] == b'/'
+            {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
 fn parse_html_meta(html: &str) -> HtmlMeta {
     let lower = html.to_ascii_lowercase();
     let mut metas: Vec<(String, String)> = Vec::new();
@@ -824,11 +1047,29 @@ fn parse_html_meta(html: &str) -> HtmlMeta {
     let mut pos = 0usize;
     while let Some(rel) = lower[pos..].find('<') {
         let start = pos + rel;
+        if html[start..].starts_with("<!--") {
+            if let Some(rel_end) = html[start + 4..].find("-->") {
+                pos = start + 4 + rel_end + 3;
+                continue;
+            }
+            break;
+        }
         let Some(end) = find_tag_end(html, start) else {
             break;
         };
         let tag = &html[start + 1..end];
         let trimmed = tag.trim_start().to_ascii_lowercase();
+        if let Some(raw_tag) = raw_text_tag_name(&trimmed) {
+            let close_needle = format!("</{raw_tag}");
+            if let Some(rel_close) = lower[end..].find(&close_needle) {
+                let close_start = end + rel_close;
+                if let Some(gt) = html[close_start..].find('>') {
+                    pos = close_start + gt + 1;
+                    continue;
+                }
+            }
+            break;
+        }
         if trimmed.starts_with("meta")
             && (trimmed.len() == 4
                 || trimmed.as_bytes()[4].is_ascii_whitespace()
@@ -1501,5 +1742,90 @@ mod tests {
         let mut unknown_webp = webp;
         unknown_webp[12..16].copy_from_slice(b"NOPE");
         assert_eq!(image_dimensions("image/webp", &unknown_webp), None);
+    }
+
+    #[test]
+    fn decodes_html_with_declared_and_meta_charsets() {
+        let bytes =
+            b"<title>Caf\xe9</title><meta property=\"og:description\" content=\"Cr\xe8me\">";
+        let html = decode_html(bytes, "text/html; charset=windows-1252");
+        let meta = parse_html_meta(&html);
+        assert_eq!(meta.title.as_deref(), Some("Café"));
+        assert_eq!(meta.description.as_deref(), Some("Crème"));
+
+        let with_meta = b"<meta charset=\"windows-1252\"><title>Caf\xe9</title>";
+        let html = decode_html(with_meta, "text/html");
+        assert_eq!(parse_html_meta(&html).title.as_deref(), Some("Café"));
+
+        let http_equiv = b"<meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1252\"><title>Na\xefve</title>";
+        let html = decode_html(http_equiv, "text/html");
+        assert_eq!(parse_html_meta(&html).title.as_deref(), Some("Naïve"));
+    }
+
+    #[test]
+    fn ignores_markup_in_comments_script_and_style() {
+        let html = r#"<html><head>
+            <script>var x = '<meta property="og:title" content="Placeholder"><meta property="og:image" content="https://evil/fake.png">';</script>
+            <style>/* <meta property="og:description" content="Css"> */</style>
+            <!-- <meta property="og:site_name" content="Comment"> -->
+            <meta property="og:title" content="Real Title">
+            <meta property="og:image" content="https://cdn.example.com/real.png">
+        </head></html>"#;
+        let meta = parse_html_meta(html);
+        assert_eq!(meta.title.as_deref(), Some("Real Title"));
+        assert_eq!(
+            meta.image.as_deref(),
+            Some("https://cdn.example.com/real.png")
+        );
+        assert_eq!(meta.description, None);
+        assert_eq!(meta.site_name, None);
+    }
+
+    #[test]
+    fn exact_html_cap_stops_reading_without_stalling() {
+        let mut out = Vec::new();
+        assert!(!read_capped_chunk(&mut out, b"abcd", 4, true).unwrap());
+        assert_eq!(out, b"abcd");
+        assert!(reached_truncation_cap(out.len(), 4, true));
+        assert!(!reached_truncation_cap(out.len(), 4, false));
+        assert!(reached_truncation_cap(5, 4, true));
+    }
+
+    #[test]
+    fn body_read_errors_preserve_timeout_classification() {
+        assert_eq!(body_read_error_message(true), "body read timed out");
+        assert_eq!(body_read_error_message(false), "body read failed");
+        assert!(body_read_error_message(true).contains("timed out"));
+    }
+
+    #[test]
+    fn disabled_guard_rejects_before_any_fetch() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let error =
+            tauri::async_runtime::block_on(fetch_link_preview("https://example.com/", || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                false
+            }))
+            .unwrap_err();
+        assert_eq!(error, "link previews disabled");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn run_while_enabled_cancels_pending_work_on_disable() {
+        let enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let toggler = enabled.clone();
+        let result = tauri::async_runtime::block_on(async move {
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                toggler.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+            run_while_enabled(
+                &|| enabled.load(std::sync::atomic::Ordering::SeqCst),
+                std::future::pending::<Result<u8, String>>(),
+            )
+            .await
+        });
+        assert_eq!(result.unwrap_err(), "link previews disabled");
     }
 }

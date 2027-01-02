@@ -46,7 +46,7 @@ Covered cases:
 
 ## Privacy Tradeoff
 
-Automatic preview fetching is enabled by default (`link_previews_enabled = true`). When a message renders, the app contacts the destination host (and provider oEmbed/thumbnail hosts) from the recipient's device, which reveals the recipient's IP address and viewing time to that host without a click — including in E2EE conversations where the URL is sender-controlled. This matches the approved automatic-preview goal and is documented here rather than hidden; users who do not accept this tradeoff can disable `Automatic link previews` in the tray menu (Windows/Linux) or app menu (macOS). The menu toggle persists the setting and applies it live (removes injected cards and restores hidden fallback anchors when disabled). On every page load the injected script starts paused and queries the read-only Rust command `get_link_previews_enabled` for the authoritative persisted setting (origin-independent, unlike sessionStorage); the Rust `fetch_link_preview` command also rejects fetches while disabled (fails closed on settings-read errors). “Log out & clear all data” resets all settings to defaults, including re-enabling link previews.
+Automatic preview fetching is enabled by default (`link_previews_enabled = true`). When a message renders, the app contacts the destination host (and provider oEmbed/thumbnail hosts) from the recipient's device, which reveals the recipient's IP address and viewing time to that host without a click — including in E2EE conversations where the URL is sender-controlled. This matches the approved automatic-preview goal and is documented here rather than hidden; users who do not accept this tradeoff can disable `Automatic link previews` in the tray menu (Windows/Linux) or app menu (macOS). The menu toggle persists the setting and applies it live only after the save succeeds (failed saves roll the checkbox back; removes injected cards and restores hidden fallback anchors when disabled). On every page load the injected script starts paused and queries the read-only Rust command `get_link_previews_enabled` for the authoritative persisted setting (origin-independent, unlike sessionStorage); the Rust `fetch_link_preview` command rejects fetches while disabled (fails closed on settings-read errors), rechecks after acquiring a concurrency permit, and wraps the fetch in a 100 ms opt-out poller that drops/cancels in-flight requests immediately; every redirect and thumbnail step also rechecks the guard. “Log out & clear all data” resets all settings to defaults, including re-enabling link previews.
 
 ## Approaches Considered
 
@@ -120,7 +120,9 @@ Automatic preview fetching is enabled by default (`link_previews_enabled = true`
    - Provider whitelist matches the URL host/path patterns (same intent as Messenger's `MAWExternalLinkUtil`); other URLs skip directly to HTML.
 3. **Open Graph / HTML fallback** for all other URLs:
    - GET page with bounded body size and timeout.
-   - Parse `<meta property="og:title|og:description|og:image|og:url|og:site_name">`, `twitter:title|description|image`, `<title>`, and `<meta name="description">`.
+   - Decode HTML using the declared `Content-Type` charset or HTML-detected `<meta charset>`/`<meta http-equiv="content-type">` (`encoding_rs`), falling back to UTF-8 with replacement.
+   - Parse `<meta property="og:title|og:description|og:image|og:url|og:site_name">`, `twitter:title|description|image`, `<title>`, and `<meta name="description">`; skip HTML comments and raw-text `<script>`/`<style>`/`<textarea>`/`<xmp>`/`<iframe>`/`<noembed>`/`<noframes>` bodies so template/inert markup is not treated as metadata.
+   - HTML body reads stop as soon as the 512 KiB cap is exactly filled (no stall waiting for another chunk); JSON/image reads remain strict and reject any over-cap bytes. Body-read timeouts retain a `"timed out"` classification for transient retry.
    - Resolve relative image URLs against the final response URL.
    - Decode basic HTML entities in text fields.
 4. **Thumbnail**:
@@ -170,7 +172,10 @@ Re-check the article right before injection. If a native rich preview appeared d
 - Debounce candidate processing (~800–1200 ms) after DOM mutations / navigation so native Messenger previews get first chance to load.
 - Per-page memory cache: `Map<url, { status, preview }>` with TTL (e.g. 30 min) and bounded size (~200 entries).
 - In-flight deduplication: one invoke per URL at a time; concurrent message elements reuse the same promise.
-- Negative cache for failures (~5 min) so failed URLs do not spam invokes; timeout/queue failures (including reqwest per-request `timeout`) use a short 15 s TTL so transient congestion retries quickly. `"link previews disabled"` failures are not cached and immediately pause the script; re-enabling the setting clears all failed cache entries and triggers a fresh scan.
+- Negative cache for failures (~5 min) so failed URLs do not spam invokes; timeout/queue failures (including reqwest per-request `timeout` and body-read timeouts) use a short 15 s TTL so transient congestion retries quickly. `"link previews disabled"` failures are not cached and immediately pause the script; re-enabling the setting clears all failed cache entries, failure deadlines, and per-message attempted sets, then triggers a fresh scan.
+- Limit distinct attempted external URLs per message (including failures) to 3, tracked outside cards/pending requests; prune attempted URLs when message edits remove them. Maintain failure deadlines in a separate bounded map outside the evictable preview cache so evicting failures never triggers a refetch loop.
+- Resolved preview payloads inject into their still-connected article immediately on promise completion (before clearing pending state/relying on a later cached scan), so cache eviction from near-limit thumbnails cannot drop completed previews. Hidden fallback anchors whose URL/label no longer qualifies for enrichment are restored independently of candidate processing.
+- Periodic cached snapshots serialize a `cloneNode(true)` of `documentElement` with injected preview cards and the preview `<style>` removed, thumbnails stripped, and marked fallback anchors restored (`data-mx-lp-hidden` removed, inline display cleared), keeping inline data: images out of snapshot disk writes.
 - Process only rendered messages (MutationObserver + initial scan); virtualized messages re-entering DOM reuse cache, no background history scan.
 - Limit to at most 3 unique external previews per message to bound UI/network work.
 
@@ -216,7 +221,8 @@ Re-check the article right before injection. If a native rich preview appeared d
 - URL validation accepts http/https with standard ports; rejects `file:`, `javascript:`, credentials, non-standard ports, invalid URLs.
 - SSRF checks reject `localhost`, `127.0.0.1`, `10.x`, `172.16-31.x`, `192.168.x`, `169.254.169.254`, `100.64.x`, `::1`, `fc00::`, `fe80::`, IPv4-mapped private addresses.
 - Redirect validation rejects redirects to private/non-http targets and limits redirect count.
-- Open Graph parser handles attribute order, single/double quotes, HTML entities, relative image URLs, missing fields, and picks `<title>`/meta description fallback.
+- Open Graph parser handles attribute order, single/double quotes, quoted `>` characters, HTML entities, comments/raw-text skipping, charset decoding, relative image URLs, missing fields, and picks `<title>`/meta description fallback.
+- Fake-DOM Node harness (`scripts/test-link-preview.mjs`, wired into cargo integration tests) covers authoritative setting sync, card click routing, stale/invalid fallback restoration, attempt/failure caps, immediate injection, snapshots, and disable/enable behavior.
 - oEmbed parser handles YouTube/Vimeo/etc. JSON shapes and reject invalid/missing fields.
 - Image validation checks MIME allowlist and size cap; base64 data URL formatting correct.
 - Field truncation/normalization tests.

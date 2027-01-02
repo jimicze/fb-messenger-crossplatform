@@ -2720,6 +2720,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     var SUCCESS_TTL_MS = 30 * 60 * 1000;
     var MAX_CACHE_ENTRIES = 200;
     var MAX_CACHE_CHARS = 8 * 1024 * 1024;
+    var MAX_FAILURE_ENTRIES = 1000;
     var SCAN_DEBOUNCE_MS = 600;
     var INTERNAL_HOSTS = [
         'messenger.com', 'facebook.com', 'fbcdn.net', 'fbsbx.com',
@@ -2730,6 +2731,8 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     var inflight = new Map();
     var articleSettled = new WeakMap();
     var articlePending = new WeakMap();
+    var articleAttempted = new WeakMap();
+    var failureUntil = new Map();
     var scanTimer = null;
     var scanTimerAt = 0;
     var initialScanLogged = false;
@@ -2895,6 +2898,16 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
     function restoreHiddenFallbacks(article, urlStr) {
         var hiddenAnchors = findHiddenAttachments(article, urlStr);
         for (var i = 0; i < hiddenAnchors.length; i++) restoreFallback(hiddenAnchors[i]);
+    }
+
+    function restoreInvalidHiddenAttachments(article) {
+        var hidden = article.querySelectorAll('[data-mx-lp-hidden="1"]');
+        for (var i = 0; i < hidden.length; i++) {
+            var a = hidden[i];
+            if (a.closest(SELECTOR_CARD)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (!u || !isAttachmentAnchor(a)) restoreFallback(a);
+        }
     }
 
     function hideFallback(fallback) {
@@ -3066,6 +3079,32 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         previewCache.delete(url);
     }
 
+    function recordFailureDeadline(url, until) {
+        failureUntil.delete(url);
+        failureUntil.set(url, until);
+        if (failureUntil.size > MAX_FAILURE_ENTRIES) {
+            var now = Date.now();
+            failureUntil.forEach(function(value, key) {
+                if (now >= value) failureUntil.delete(key);
+            });
+            while (failureUntil.size > MAX_FAILURE_ENTRIES) {
+                var firstKey = failureUntil.keys().next().value;
+                if (firstKey === undefined) break;
+                failureUntil.delete(firstKey);
+            }
+        }
+    }
+
+    function failureDeadlineActive(url) {
+        var until = failureUntil.get(url);
+        if (until === undefined) return false;
+        if (Date.now() >= until) {
+            failureUntil.delete(url);
+            return false;
+        }
+        return true;
+    }
+
     function cacheSet(url, entry) {
         var now = Date.now();
         previewCache.forEach(function(existing, key) {
@@ -3149,6 +3188,7 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
                 provider: res.provider ? String(res.provider) : ''
             };
             cacheSet(url, { status: 'loaded', preview: preview, at: Date.now() });
+            failureUntil.delete(url);
             log('loaded host=' + safeHost(url) + ' provider=' + preview.provider + ' ms=' + (Date.now() - started) + ' img=' + (preview.imageDataUrl ? 1 : 0));
             return preview;
         }).catch(function(err) {
@@ -3160,10 +3200,9 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
             }
             var transient = reason.indexOf('timeout') >= 0
                 || reason.indexOf('timed out') >= 0 || reason.indexOf('queue') >= 0;
-            cacheSet(url, {
-                status: 'failed',
-                until: Date.now() + (transient ? TRANSIENT_FAIL_TTL_MS : FAIL_TTL_MS)
-            });
+            var until = Date.now() + (transient ? TRANSIENT_FAIL_TTL_MS : FAIL_TTL_MS);
+            cacheSet(url, { status: 'failed', until: until });
+            recordFailureDeadline(url, until);
             log('failed host=' + safeHost(url) + ' reason=' + reason.slice(0, 80));
             return null;
         }).then(function(res) {
@@ -3193,11 +3232,21 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
         return set;
     }
 
+    function articleAttemptedSet(article) {
+        var set = articleAttempted.get(article);
+        if (!set) {
+            set = new Set();
+            articleAttempted.set(article, set);
+        }
+        return set;
+    }
+
     function scanArticle(article) {
         if (!previewsEnabled || !article || article.nodeType !== 1 || !article.isConnected) return;
         var now = Date.now();
         var settleMap = articleSettleMap(article);
         var pendingSet = articlePendingSet(article);
+        var attemptedSet = articleAttemptedSet(article);
         var candidates = Object.create(null);
         var anchors = article.querySelectorAll('a[href]');
         for (var i = 0; i < anchors.length; i++) {
@@ -3213,7 +3262,13 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
             var au = resolveExternalUrl(att.getAttribute('href') || '');
             if (au) candidates[au.href] = true;
         }
+        attemptedSet.forEach(function(attemptedUrl) {
+            if (!Object.prototype.hasOwnProperty.call(candidates, attemptedUrl)) {
+                attemptedSet.delete(attemptedUrl);
+            }
+        });
         removeStaleCards(article, candidates);
+        restoreInvalidHiddenAttachments(article);
         var waitMin = 0;
         function noteWait(ms) {
             var clamped = Math.max(50, Math.min(1100, ms));
@@ -3266,12 +3321,26 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
                 injectPreview(article, url, cached);
                 return;
             }
+            if (failureDeadlineActive(url)) return;
+            if (attemptedSet.has(url)) return;
+            if (attemptedSet.size >= MAX_PREVIEWS_PER_MESSAGE) return;
+            attemptedSet.add(url);
             pendingSet.add(url);
             var settle = function() {
                 pendingSet.delete(url);
                 scheduleScan(0);
             };
-            fetchPreview(url).then(settle, settle);
+            fetchPreview(url).then(function(preview) {
+                try {
+                    if (preview && previewsEnabled && article.isConnected) {
+                        injectPreview(article, url, preview);
+                    }
+                } catch(_) {
+                    log('inject error host=' + safeHost(url));
+                } finally {
+                    settle();
+                }
+            }, settle);
         });
         if (waitMin > 0) scheduleScan(waitMin);
     }
@@ -3317,6 +3386,13 @@ const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
             previewCache.forEach(function(entry, key) {
                 if (entry && entry.status === 'failed') cacheDelete(key);
             });
+            failureUntil.clear();
+            try {
+                var allArticles = document.querySelectorAll(SELECTOR_ARTICLE);
+                for (var a = 0; a < allArticles.length; a++) {
+                    articleAttempted.delete(allArticles[a]);
+                }
+            } catch(_) {}
             scheduleScan(0);
             return;
         }
@@ -3433,6 +3509,22 @@ fn build_link_preview_toggle_script(enabled: bool) -> String {
         "if (typeof window.__mxSetLinkPreviewsEnabled === 'function') {{ window.__mxSetLinkPreviewsEnabled({}); }}",
         if enabled { "true" } else { "false" }
     )
+}
+
+/// Persist the preview toggle and apply it live only after the save succeeds.
+/// A failed save returns an error so the menu item can roll back its checkbox
+/// instead of showing a privacy opt-out that would not survive restart.
+fn apply_link_previews_toggle(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = services::auth::load_settings(app).unwrap_or_default();
+    settings.link_previews_enabled = enabled;
+    services::auth::save_settings(app, &settings)?;
+    if let Some(wv) = app.get_webview_window("main") {
+        let script = build_link_preview_toggle_script(enabled);
+        if let Err(e) = wv.eval(&script) {
+            log::warn!("[MessengerX][LinkPreview] toggle eval failed: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// Overrides `window.open()` to intercept external links that Messenger opens
@@ -5105,8 +5197,24 @@ const SNAPSHOT_TRIGGER_SCRIPT: &str = r#"
         if (!navigator.onLine) return;
         var url = window.location.href;
         if (url.indexOf('messenger.com') === -1) return;
-        var html = document.documentElement.outerHTML;
-        window.__TAURI__.core.invoke('save_snapshot', { html: html, url: url });
+        // Serialize a clone without injected preview cards/thumbnails and
+        // restore fallback anchors hidden for them so cached snapshots stay
+        // small and do not persist inline data: images.
+        var root = document.documentElement.cloneNode(true);
+        var cards = root.querySelectorAll('[data-mx-link-preview]');
+        for (var i = 0; i < cards.length; i++) {
+            if (cards[i].parentElement) cards[i].parentElement.removeChild(cards[i]);
+        }
+        var style = root.querySelector('#mx-link-preview-style');
+        if (style && style.parentElement) style.parentElement.removeChild(style);
+        var hidden = root.querySelectorAll('[data-mx-lp-hidden="1"]');
+        for (var j = 0; j < hidden.length; j++) {
+            hidden[j].removeAttribute('data-mx-lp-hidden');
+            hidden[j].style.display = '';
+        }
+        var html = root.outerHTML;
+        window.__TAURI__.core.invoke('save_snapshot', { html: html, url: url })
+            .catch(function() {});
     } catch(e) { console.error('[MessengerX] Failed to save snapshot:', e); }
 })();
 "#;
@@ -8254,17 +8362,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     // ---- Toggle: automatic link previews ----
                     "link_previews_enabled" => {
                         if let Ok(checked) = link_previews_c.is_checked() {
-                            let mut s =
-                                services::auth::load_settings(handle).unwrap_or_default();
-                            s.link_previews_enabled = checked;
-                            let _ = services::auth::save_settings(handle, &s);
-                            if let Some(wv) = handle.get_webview_window("main") {
-                                let script = build_link_preview_toggle_script(checked);
-                                if let Err(e) = wv.eval(&script) {
-                                    log::warn!(
-                                        "[MessengerX][LinkPreview] toggle eval failed: {e}"
-                                    );
-                                }
+                            if let Err(e) = apply_link_previews_toggle(handle, checked) {
+                                log::warn!(
+                                    "[MessengerX][LinkPreview] toggle save failed: {e}"
+                                );
+                                let _ = link_previews_c.set_checked(!checked);
                             }
                         }
                     }
@@ -8831,14 +8933,9 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 // ---- Toggle: automatic link previews ----
                 "link_previews_enabled" => {
                     if let Ok(checked) = link_previews_c.is_checked() {
-                        let mut s = services::auth::load_settings(&h).unwrap_or_default();
-                        s.link_previews_enabled = checked;
-                        let _ = services::auth::save_settings(&h, &s);
-                        if let Some(wv) = h.get_webview_window("main") {
-                            let script = build_link_preview_toggle_script(checked);
-                            if let Err(e) = wv.eval(&script) {
-                                log::warn!("[MessengerX][LinkPreview] toggle eval failed: {e}");
-                            }
+                        if let Err(e) = apply_link_previews_toggle(&h, checked) {
+                            log::warn!("[MessengerX][LinkPreview] toggle save failed: {e}");
+                            let _ = link_previews_c.set_checked(!checked);
                         }
                     }
                 }
@@ -9231,6 +9328,15 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    fn production_source() -> &'static str {
+        const SOURCE: &str = include_str!("lib.rs");
+        let marker = "\n#[cfg(test)]\nmod tests";
+        match SOURCE.find(marker) {
+            Some(index) => &SOURCE[..index],
+            None => SOURCE,
+        }
+    }
+
     mod diagnostic_telemetry {
         use super::super::{DIAGNOSTIC_TELEMETRY_SCRIPT, NETWORK_LOGGER_SCRIPT};
 
@@ -10498,7 +10604,7 @@ mod tests {
     mod link_preview_script {
         use super::super::{
             build_link_preview_script, build_link_preview_toggle_script, LINK_PREVIEW_SCRIPT,
-            WINDOW_OPEN_OVERRIDE_SCRIPT,
+            SNAPSHOT_TRIGGER_SCRIPT, WINDOW_OPEN_OVERRIDE_SCRIPT,
         };
 
         #[test]
@@ -10527,7 +10633,7 @@ mod tests {
                 LINK_PREVIEW_SCRIPT
                     .matches("!isAttachmentAnchor(a)")
                     .count(),
-                3
+                4
             );
             assert!(LINK_PREVIEW_SCRIPT.contains("!isAttachmentAnchor(att)"));
             assert!(LINK_PREVIEW_SCRIPT.contains("function findHiddenAttachments(article, urlStr)"));
@@ -10635,11 +10741,37 @@ mod tests {
                 .contains("Object.prototype.hasOwnProperty.call(candidates, cardUrl)"));
             assert!(LINK_PREVIEW_SCRIPT.contains("removeStaleCards(article, candidates);"));
             // When neither a card nor a native rich preview remains, hidden
-            // fallback anchors are restored before waiting/retrying.
+            // fallback anchors are restored before waiting/retrying. Marked
+            // anchors whose URL/label no longer qualifies are restored too.
             assert!(
                 LINK_PREVIEW_SCRIPT.contains("function restoreHiddenFallbacks(article, urlStr)")
             );
             assert!(LINK_PREVIEW_SCRIPT.contains("restoreHiddenFallbacks(article, url);"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("function restoreInvalidHiddenAttachments(article)")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("restoreInvalidHiddenAttachments(article);"));
+            // Per-message distinct attempted URLs include failures; failure
+            // deadlines live outside the evictable preview cache; resolved
+            // previews inject immediately before cache eviction.
+            assert!(LINK_PREVIEW_SCRIPT.contains("var articleAttempted = new WeakMap();"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("var failureUntil = new Map();"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function recordFailureDeadline(url, until)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function failureDeadlineActive(url)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (attemptedSet.has(url)) return;"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("if (attemptedSet.size >= MAX_PREVIEWS_PER_MESSAGE) return;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("fetchPreview(url).then(function(preview) {"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("injectPreview(article, url, preview);"));
+            // Snapshots serialize a cleaned clone: no cards/thumbnails/style
+            // and hidden fallback anchors restored.
+            assert!(SNAPSHOT_TRIGGER_SCRIPT.contains("document.documentElement.cloneNode(true)"));
+            assert!(SNAPSHOT_TRIGGER_SCRIPT.contains("removeChild(cards[i])"));
+            assert!(SNAPSHOT_TRIGGER_SCRIPT.contains("removeChild(style)"));
+            assert!(
+                SNAPSHOT_TRIGGER_SCRIPT.contains("hidden[j].removeAttribute('data-mx-lp-hidden')")
+            );
+            assert!(SNAPSHOT_TRIGGER_SCRIPT.contains("hidden[j].style.display = '';"));
         }
 
         #[test]
@@ -10807,16 +10939,21 @@ mod tests {
 
         #[test]
         fn script_is_wired_into_main_window_and_log_summary() {
-            const SOURCE: &str = include_str!("lib.rs");
-            assert!(SOURCE.contains(
+            let source = super::production_source();
+            assert!(!source.contains("fn script_is_wired_into_main_window_and_log_summary"));
+            assert!(source.contains(
                 "let link_preview_script = build_link_preview_script(settings.link_previews_enabled);"
             ));
-            assert!(SOURCE.contains(".initialization_script(&link_preview_script);"));
-            assert!(SOURCE.contains("link_preview_script_label"));
-            assert!(SOURCE.contains("linkPreview(disabled)"));
-            assert!(SOURCE.contains("\"link_previews_enabled\" =>"));
-            assert!(SOURCE.contains("build_link_preview_toggle_script(checked)"));
-            assert!(SOURCE.contains("commands::get_link_previews_enabled"));
+            assert!(source.contains(".initialization_script(&link_preview_script);"));
+            assert!(source.contains("link_preview_script_label"));
+            assert!(source.contains("linkPreview(disabled)"));
+            assert!(source.contains("\"link_previews_enabled\" =>"));
+            assert!(source.contains("apply_link_previews_toggle(handle, checked)"));
+            assert!(source.contains("apply_link_previews_toggle(&h, checked)"));
+            assert!(source.contains("link_previews_c.set_checked(!checked)"));
+            assert!(source.contains("commands::get_link_previews_enabled"));
+            assert!(source.contains("fn build_link_preview_toggle_script(enabled: bool) -> String"));
+            assert!(source.contains("window.__mxSetLinkPreviewsEnabled({});"));
         }
 
         #[test]
@@ -10847,6 +10984,8 @@ mod tests {
                 .contains("window.__mxSetLinkPreviewsEnabled = setLinkPreviewsEnabled;"));
             assert!(LINK_PREVIEW_SCRIPT
                 .contains("if (entry && entry.status === 'failed') cacheDelete(key);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("failureUntil.clear();"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("articleAttempted.delete(allArticles[a]);"));
             assert!(LINK_PREVIEW_SCRIPT.contains("if (!previewsEnabled) return;"));
             assert!(
                 LINK_PREVIEW_SCRIPT.contains("if (!previewsEnabled) return Promise.resolve(null);")

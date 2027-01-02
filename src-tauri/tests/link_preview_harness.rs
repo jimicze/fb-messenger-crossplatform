@@ -21,7 +21,7 @@ fn link_preview_script_behavioral_harness_passes() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("All 8 link preview scenarios passed."),
+        stdout.contains("All 13 link preview scenarios passed."),
         "unexpected harness output:\n{stdout}"
     );
 }

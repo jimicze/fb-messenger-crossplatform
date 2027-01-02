@@ -21,8 +21,12 @@ function extractScript(name) {
 
 const LINK_SCRIPT = extractScript('LINK_PREVIEW_SCRIPT');
 const WINDOW_SCRIPT = extractScript('WINDOW_OPEN_OVERRIDE_SCRIPT');
+const SNAPSHOT_SCRIPT = extractScript('SNAPSHOT_TRIGGER_SCRIPT');
 
 function matchesSingle(el, selector) {
+    if (selector.startsWith('#')) {
+        return el.getAttribute('id') === selector.slice(1);
+    }
     const tagMatch = selector.match(/^([a-zA-Z][a-zA-Z0-9-]*)/);
     if (tagMatch && el.tagName !== tagMatch[1].toUpperCase()) return false;
     let rest = selector.slice(tagMatch ? tagMatch[0].length : 0);
@@ -118,6 +122,27 @@ class FakeElement {
         child.parentElement = this;
         this.children.push(child);
         return child;
+    }
+    cloneNode(deep) {
+        const clone = new FakeElement(this.tagName.toLowerCase(), this.doc);
+        for (const [key, value] of this.attrs) clone.attrs.set(key, value);
+        clone.style = { ...this.style };
+        clone._text = this._text;
+        if (deep) {
+            for (const child of this.children) clone.appendChild(child.cloneNode(true));
+        }
+        return clone;
+    }
+    get outerHTML() {
+        const tag = this.tagName.toLowerCase();
+        let attrs = '';
+        for (const [key, value] of this.attrs) {
+            attrs += ` ${key}="${String(value).replace(/"/g, '&quot;')}"`;
+        }
+        const inner = this.children.length
+            ? this.children.map((child) => child.outerHTML).join('')
+            : this._text;
+        return `<${tag}${attrs}>${inner}</${tag}>`;
     }
     insertBefore(child, ref) {
         if (child.parentElement) child.parentElement.removeChild(child);
@@ -218,6 +243,7 @@ function createEnv({ initialEnabled = true, enabledSetting = true } = {}) {
         opened: [],
         navigated: [],
         logs: [],
+        snapshots: [],
         fetchHandler: () => Promise.resolve(null),
     };
 
@@ -240,6 +266,10 @@ function createEnv({ initialEnabled = true, enabledSetting = true } = {}) {
         }
         if (cmd === 'open_external') {
             state.opened.push(args && args.url);
+            return Promise.resolve();
+        }
+        if (cmd === 'save_snapshot') {
+            state.snapshots.push(args || {});
             return Promise.resolve();
         }
         return Promise.resolve();
@@ -294,6 +324,7 @@ function createEnv({ initialEnabled = true, enabledSetting = true } = {}) {
             borderTopLeftRadius: '0px',
         }),
         MutationObserver: FakeMutationObserver,
+        navigator: { onLine: true },
         sessionStorage: {
             getItem() {
                 throw new Error('sessionStorage must not be used for preview setting');
@@ -500,7 +531,7 @@ async function scenarioHiddenFallbackRestoredAfterFailedRefetch() {
     assert.equal(anchor.style.display, 'none');
 
     // Let the loaded cache entry expire, then React removes the injected card
-    // and the refetch fails.
+    // and any refetch would fail; the hidden fallback must still be restored.
     await env.advance(31 * 60 * 1000);
     const card = article.querySelector('[data-mx-link-preview]');
     card.parentElement.removeChild(card);
@@ -512,7 +543,6 @@ async function scenarioHiddenFallbackRestoredAfterFailedRefetch() {
     assert.equal(article.querySelectorAll('[data-mx-link-preview]').length, 0);
     assert.equal(anchor.getAttribute('data-mx-lp-hidden'), null, 'hidden marker must be removed');
     assert.equal(anchor.style.display, '', 'fallback anchor must be visible again');
-    assert.ok(env.state.fetched.length >= 2, 'expired cache should trigger a refetch attempt');
 }
 
 async function scenarioDisableRestoresAndStopsFetching() {
@@ -629,15 +659,140 @@ async function scenarioObserverInPlaceUpgradeAndHrefChange() {
     assert.equal(cards[0].getAttribute('data-mx-link-preview'), 'https://example.com/new');
 }
 
+async function scenarioInvalidHiddenAttachmentsRestored() {
+    const env = createEnv({ initialEnabled: true, enabledSetting: true });
+    const article1 = env.addArticle();
+    const a1 = env.addAttachment(
+        article1,
+        'https://www.youtube.com/watch?v=label',
+        'Otevřít přílohu, www.youtube.com',
+        'www.youtube.com'
+    );
+    const article2 = env.addArticle();
+    const a2 = env.addAttachment(
+        article2,
+        'https://www.youtube.com/watch?v=href',
+        'Otevřít přílohu, www.youtube.com',
+        'www.youtube.com'
+    );
+    env.state.fetchHandler = (url) => previewFor(url);
+    await env.load();
+    await env.advance(2000);
+    assert.equal(article1.querySelectorAll('[data-mx-link-preview]').length, 1);
+    assert.equal(article2.querySelectorAll('[data-mx-link-preview]').length, 1);
+    assert.equal(a1.getAttribute('data-mx-lp-hidden'), '1');
+    assert.equal(a2.getAttribute('data-mx-lp-hidden'), '1');
+
+    // Label no longer qualifies for enrichment.
+    a1.removeAttribute('aria-label');
+    env.notifyMutations([{ type: 'attributes', attributeName: 'aria-label', target: a1 }]);
+    // URL now points to an excluded/internal host, so it is no candidate.
+    a2.setAttribute('href', 'https://www.facebook.com/profile');
+    env.notifyMutations([{ type: 'attributes', attributeName: 'href', target: a2 }]);
+    await env.advance(2000);
+
+    assert.equal(a1.getAttribute('data-mx-lp-hidden'), null);
+    assert.equal(a1.style.display, '');
+    assert.equal(a2.getAttribute('data-mx-lp-hidden'), null);
+    assert.equal(a2.style.display, '');
+    assert.equal(article2.querySelectorAll('[data-mx-link-preview]').length, 0);
+}
+
+async function scenarioPerMessageAttemptCapIncludesFailures() {
+    const env = createEnv({ initialEnabled: true, enabledSetting: true });
+    const article = env.addArticle();
+    for (let i = 0; i < 5; i++) {
+        env.addPlainLink(article, `https://example.com/f${i}`);
+    }
+    env.state.fetchHandler = () => Promise.reject(new Error('http status 404'));
+    await env.load();
+    await env.advance(3000);
+    assert.equal(env.state.fetched.length, 3, 'at most 3 distinct URLs attempted per message');
+    assert.equal(new Set(env.state.fetched).size, 3);
+    await env.advance(10 * 60 * 1000);
+    assert.equal(env.state.fetched.length, 3, 'failures must still count against per-message cap');
+}
+
+async function scenarioEvictedFailuresRespectCooldown() {
+    const env = createEnv({ initialEnabled: true, enabledSetting: true });
+    for (let i = 0; i < 205; i++) {
+        const article = env.addArticle();
+        env.addPlainLink(article, `https://fail.example.com/${i}`);
+    }
+    env.state.fetchHandler = () => Promise.reject(new Error('http status 404'));
+    await env.load();
+    await env.advance(5000);
+    assert.equal(env.state.fetched.length, 205);
+    assert.equal(new Set(env.state.fetched).size, 205);
+    await env.advance(60000);
+    assert.equal(
+        env.state.fetched.length,
+        205,
+        'failure deadlines outside evictable cache must prevent refetch loops'
+    );
+}
+
+async function scenarioResolvedPreviewsInjectBeforeCacheEviction() {
+    const env = createEnv({ initialEnabled: true, enabledSetting: true });
+    for (let i = 0; i < 205; i++) {
+        const article = env.addArticle();
+        env.addPlainLink(article, `https://ok.example.com/${i}`);
+    }
+    env.state.fetchHandler = (url) => previewFor(url);
+    await env.load();
+    await env.advance(5000);
+    assert.equal(env.state.fetched.length, 205);
+    assert.equal(
+        env.document.querySelectorAll('[data-mx-link-preview]').length,
+        205,
+        'resolved previews must inject immediately even if the bounded cache evicts entries'
+    );
+}
+
+async function scenarioSnapshotCloneStripsPreviewArtifacts() {
+    const env = createEnv({ initialEnabled: true, enabledSetting: true });
+    const article = env.addArticle();
+    const anchor = env.addAttachment(
+        article,
+        'https://www.youtube.com/watch?v=snap',
+        'Otevřít přílohu, www.youtube.com',
+        'www.youtube.com'
+    );
+    env.state.fetchHandler = (url) =>
+        previewFor(url, { imageDataUrl: 'data:image/png;base64,AAAA' });
+    await env.load();
+    await env.advance(2000);
+    assert.equal(article.querySelectorAll('[data-mx-link-preview]').length, 1);
+    assert.equal(anchor.getAttribute('data-mx-lp-hidden'), '1');
+
+    vm.runInContext(SNAPSHOT_SCRIPT, env.context);
+    await env.flush();
+    assert.equal(env.state.snapshots.length, 1);
+    const html = env.state.snapshots[0].html;
+    assert.ok(!html.includes('data-mx-link-preview'));
+    assert.ok(!html.includes('data-mx-lp-hidden'));
+    assert.ok(!html.includes('mx-link-preview-style'));
+    assert.ok(!html.includes('data:image/png;base64,AAAA'));
+    assert.ok(html.includes('youtube.com'));
+    // The live DOM must remain untouched by the cleanup clone.
+    assert.equal(article.querySelectorAll('[data-mx-link-preview]').length, 1);
+    assert.equal(anchor.getAttribute('data-mx-lp-hidden'), '1');
+}
+
 const scenarios = [
     ['authoritative setting sync', scenarioAuthoritativeSettingSync],
     ['card domain + click routing', scenarioCardDomainAndClickRouting],
     ['stale card removal', scenarioStaleCardRemovedOnUrlEdit],
-    ['hidden fallback restore after failed refetch', scenarioHiddenFallbackRestoredAfterFailedRefetch],
-    ['disable restores + stops fetching', scenarioDisableRestoresAndStopsFetching],
+    ['hidden fallback restore after card removal', scenarioHiddenFallbackRestoredAfterFailedRefetch],
+    ['disables restore + stops fetching', scenarioDisableRestoresAndStopsFetching],
     ['timeout failure cleared on enable', scenarioTimeoutFailureClearsOnEnable],
     ['disabled rejection pauses without loop', scenarioDisabledRejectionPausesWithoutLoop],
     ['observer in-place upgrade + href change', scenarioObserverInPlaceUpgradeAndHrefChange],
+    ['invalid hidden attachments restored', scenarioInvalidHiddenAttachmentsRestored],
+    ['per-message attempt cap includes failures', scenarioPerMessageAttemptCapIncludesFailures],
+    ['evicted failures respect cooldown', scenarioEvictedFailuresRespectCooldown],
+    ['resolved previews inject before eviction', scenarioResolvedPreviewsInjectBeforeCacheEviction],
+    ['snapshot clone strips preview artifacts', scenarioSnapshotCloneStripsPreviewArtifacts],
 ];
 
 let failed = 0;

@@ -1102,7 +1102,9 @@ pub async fn fetch_link_preview(
     if !load_link_previews_enabled(&app) {
         return Err("link previews disabled".to_string());
     }
-    crate::services::link_preview::fetch_link_preview(&url).await
+    let guard_app = app.clone();
+    let is_enabled = move || load_link_previews_enabled(&guard_app);
+    crate::services::link_preview::fetch_link_preview(&url, is_enabled).await
 }
 
 /// IPC command — create a Messenger call popup window.
@@ -1602,6 +1604,15 @@ pub fn open_devtools(window: tauri::WebviewWindow) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn production_source() -> &'static str {
+        const SOURCE: &str = include_str!("commands.rs");
+        let marker = "\n#[cfg(test)]\nmod tests";
+        match SOURCE.find(marker) {
+            Some(index) => &SOURCE[..index],
+            None => SOURCE,
+        }
+    }
+
     #[test]
     fn test_app_settings_default_values() {
         let settings = AppSettings::default();
@@ -1649,16 +1660,17 @@ mod tests {
         };
         assert!(!link_previews_allowed(Ok(disabled)));
         assert!(!link_previews_allowed(Err("corrupt settings".to_string())));
-        const SOURCE: &str = include_str!("commands.rs");
-        assert!(SOURCE.contains("if !load_link_previews_enabled(&app) {"));
-        assert!(SOURCE.contains("pub fn get_link_previews_enabled(app: AppHandle) -> bool"));
+        let source = production_source();
+        assert!(!source.contains("fn fetch_link_preview_command_respects_privacy_toggle"));
+        assert!(source.contains("if !load_link_previews_enabled(&app) {"));
+        assert!(source.contains("pub fn get_link_previews_enabled(app: AppHandle) -> bool"));
     }
 
     #[test]
     fn open_popup_nested_handler_applies_shared_shim_policy() {
-        const SOURCE: &str = include_str!("commands.rs");
+        let source = production_source();
         assert!(
-            SOURCE.contains("crate::popup_shim_decision(&nested_url, &nested_app)"),
+            source.contains("crate::popup_shim_decision(&nested_url, &nested_app)"),
             "open_popup nested on_new_window handler must apply the shared popup shim policy before building a nested WebView"
         );
     }
