@@ -91,6 +91,8 @@ pub struct Translations {
     pub settings_clear_logs: String,
     /// "Auto-update" toggle label.
     pub settings_auto_update: String,
+    /// "Automatic link previews" toggle label (fetches sender-provided URLs).
+    pub settings_link_previews: String,
     /// Dialog title shown when an update is available.
     pub settings_update_dialog_title: String,
     /// Dialog body shown when an update is available; `{}` is replaced with the version string.
@@ -148,6 +150,7 @@ fn english() -> Translations {
         settings_view_logs: "View Logs\u{2026}".to_string(),
         settings_clear_logs: "Clear Logs".to_string(),
         settings_auto_update: "Auto-update".to_string(),
+        settings_link_previews: "Automatic link previews".to_string(),
         settings_update_dialog_title: "Update Available".to_string(),
         settings_update_dialog_body: "Messenger X v{} is available. Install now?".to_string(),
         settings_update_install_btn: "Install".to_string(),
@@ -185,6 +188,7 @@ fn czech() -> Translations {
         settings_view_logs: "Zobrazit logy\u{2026}".to_string(),
         settings_clear_logs: "Vymazat logy".to_string(),
         settings_auto_update: "Automatick\u{00e9} aktualizace".to_string(),
+        settings_link_previews: "Automatick\u{00e9} n\u{00e1}hledy odkaz\u{016f}".to_string(),
         settings_update_dialog_title: "Dostupn\u{00e1} aktualizace".to_string(),
         settings_update_dialog_body: "Messenger X v{} je k dispozici. Nainstalovat nyn\u{00ed}?".to_string(),
         settings_update_install_btn: "Nainstalovat".to_string(),
@@ -261,6 +265,7 @@ mod tests {
                 &t.settings_view_logs,
                 &t.settings_clear_logs,
                 &t.settings_auto_update,
+                &t.settings_link_previews,
                 &t.settings_update_dialog_title,
                 &t.settings_update_dialog_body,
                 &t.settings_update_install_btn,

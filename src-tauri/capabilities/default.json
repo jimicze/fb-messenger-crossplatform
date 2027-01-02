@@ -30,6 +30,8 @@
     "allow-load-snapshot",
     "allow-clear-all-data",
     "allow-open-external",
+    "allow-fetch-link-preview",
+    "allow-get-link-previews-enabled",
     "allow-set-zoom",
     "allow-get-zoom",
     "allow-check-for-update",

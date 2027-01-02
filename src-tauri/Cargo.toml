@@ -33,6 +33,11 @@ tauri-plugin-process = "2"
 tauri-plugin-autostart = "2"
 tauri-plugin-log = "2"
 tauri-plugin-dialog = "2.0.0-beta.0"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+base64 = "0.22"
+encoding_rs = "0.8"
+tokio = { version = "1", features = ["net", "sync", "time", "macros"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.18", features = ["v3_24"] }

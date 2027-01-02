@@ -29,6 +29,11 @@ pub struct AppSettings {
     pub start_minimized: bool,
     /// Whether to automatically check for updates in the background (once per month).
     pub auto_update: bool,
+    /// Whether automatic link previews may fetch sender-provided external URLs
+    /// from this device. Disabling prevents automatic preview fetching there
+    /// (which would otherwise reveal the viewer's IP address and viewing time
+    /// to the destination host).
+    pub link_previews_enabled: bool,
     /// Unix timestamp (seconds) of the last update check; `None` if never checked.
     pub last_update_check_secs: Option<u64>,
     /// Last visited Messenger thread URL (`/t/...` or `/e2ee/t/...`).
@@ -48,6 +53,7 @@ impl Default for AppSettings {
             autostart: false,
             start_minimized: false,
             auto_update: true,
+            link_previews_enabled: true,
             last_update_check_secs: None,
             last_messenger_url: None,
             appearance: "system".to_string(),
@@ -1062,6 +1068,45 @@ fn open_external_url(app: &AppHandle, url: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Interpret a settings load result for link-preview permission.
+/// Fails closed when settings cannot be read.
+fn link_previews_allowed(settings: Result<AppSettings, String>) -> bool {
+    settings.map(|s| s.link_previews_enabled).unwrap_or(false)
+}
+
+fn load_link_previews_enabled(app: &AppHandle) -> bool {
+    let loaded = crate::services::auth::load_settings(app);
+    if let Err(e) = &loaded {
+        log::warn!("[LinkPreview] settings load failed: {e}");
+    }
+    link_previews_allowed(loaded)
+}
+
+/// Returns whether automatic link previews are enabled in persisted settings.
+/// Callable from remote origins so the injected script can sync its live gate
+/// with the authoritative Rust-side setting on every page load.
+#[tauri::command]
+pub fn get_link_previews_enabled(app: AppHandle) -> bool {
+    load_link_previews_enabled(&app)
+}
+
+/// Fetch external link metadata and optional thumbnail for a preview card.
+///
+/// Callable from remote messenger.com JS, so all URL/SSRF/body-size limits
+/// live in `services::link_preview`.
+#[tauri::command]
+pub async fn fetch_link_preview(
+    url: String,
+    app: AppHandle,
+) -> Result<crate::services::link_preview::LinkPreview, String> {
+    if !load_link_previews_enabled(&app) {
+        return Err("link previews disabled".to_string());
+    }
+    let guard_app = app.clone();
+    let is_enabled = move || load_link_previews_enabled(&guard_app);
+    crate::services::link_preview::fetch_link_preview(&url, is_enabled).await
+}
+
 /// IPC command — create a Messenger call popup window.
 ///
 /// WKWebView (macOS) does not invoke `createWebViewWith` for blank-URL
@@ -1559,6 +1604,15 @@ pub fn open_devtools(window: tauri::WebviewWindow) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn production_source() -> &'static str {
+        const SOURCE: &str = include_str!("commands.rs");
+        let marker = "\n#[cfg(test)]\nmod tests";
+        match SOURCE.find(marker) {
+            Some(index) => &SOURCE[..index],
+            None => SOURCE,
+        }
+    }
+
     #[test]
     fn test_app_settings_default_values() {
         let settings = AppSettings::default();
@@ -1576,6 +1630,7 @@ mod tests {
             autostart: true,
             start_minimized: true,
             auto_update: false,
+            link_previews_enabled: false,
             last_update_check_secs: Some(1_000_000),
             last_messenger_url: Some("https://www.messenger.com/t/123/".to_string()),
             appearance: "dark".to_string(),
@@ -1588,6 +1643,7 @@ mod tests {
         assert!(!deserialized.notification_sound);
         assert!(deserialized.autostart);
         assert!(deserialized.start_minimized);
+        assert!(!deserialized.link_previews_enabled);
         assert_eq!(
             deserialized.last_messenger_url.as_deref(),
             Some("https://www.messenger.com/t/123/")
@@ -1596,10 +1652,25 @@ mod tests {
     }
 
     #[test]
+    fn fetch_link_preview_command_respects_privacy_toggle() {
+        assert!(link_previews_allowed(Ok(AppSettings::default())));
+        let disabled = AppSettings {
+            link_previews_enabled: false,
+            ..Default::default()
+        };
+        assert!(!link_previews_allowed(Ok(disabled)));
+        assert!(!link_previews_allowed(Err("corrupt settings".to_string())));
+        let source = production_source();
+        assert!(!source.contains("fn fetch_link_preview_command_respects_privacy_toggle"));
+        assert!(source.contains("if !load_link_previews_enabled(&app) {"));
+        assert!(source.contains("pub fn get_link_previews_enabled(app: AppHandle) -> bool"));
+    }
+
+    #[test]
     fn open_popup_nested_handler_applies_shared_shim_policy() {
-        const SOURCE: &str = include_str!("commands.rs");
+        let source = production_source();
         assert!(
-            SOURCE.contains("crate::popup_shim_decision(&nested_url, &nested_app)"),
+            source.contains("crate::popup_shim_decision(&nested_url, &nested_app)"),
             "open_popup nested on_new_window handler must apply the shared popup shim policy before building a nested WebView"
         );
     }
@@ -1616,6 +1687,7 @@ mod tests {
         assert!(settings.notification_sound);
         assert!(!settings.autostart);
         assert!(!settings.start_minimized);
+        assert!(settings.link_previews_enabled);
         assert_eq!(settings.last_messenger_url, None);
         // New appearance field defaults to "system"
         assert_eq!(settings.appearance, "system");

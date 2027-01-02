@@ -2683,6 +2683,850 @@ pub(crate) const CALL_BUTTON_UNLOCK_SCRIPT: &str = r#"(function() {
 })();
 "#;
 
+/// Enriches external links in rendered messages when Messenger has no rich
+/// preview (E2EE XMA fallback domain-only attachment or plain text links).
+///
+/// The script only observes `[role="article"]` message nodes, waits briefly
+/// for native previews to settle, invokes the Rust `fetch_link_preview`
+/// command (which bypasses browser CORS with strict SSRF limits), and injects
+/// a clickable card. All network-supplied strings are inserted with
+/// textContent/setAttribute — never innerHTML.
+const LINK_PREVIEW_SCRIPT: &str = r#"(function() {
+    var SELECTOR_ARTICLE = '[role="article"]';
+    var SELECTOR_CARD = '[data-mx-link-preview]';
+    var SELECTOR_ATTACHMENT = 'a[href][aria-label]';
+    // Messenger's "Open attachment, …" aria-label is localized. Keep common
+    // locales here so fallback detection and native-rich detection stay in sync.
+    var ATTACHMENT_LABEL_PREFIXES = [
+        'open attachment',
+        'otevřít přílohu', 'otvoriť prílohu', 'otwórz załącznik',
+        'anhang öffnen', 'ouvrir la pièce jointe', 'ouvrir la pièce',
+        'abrir archivo adjunto', 'abrir adjunto', 'apri allegato', 'abrir anexo',
+        'bijlage openen',
+        'открыть вложение', 'відкрити вкладення', 'отвори прилог', 'отваряне на прикачения файл',
+        'eki aç', 'ek dosyayı aç',
+        '添付ファイルを開く', '첨부 파일 열기', '打开附件', '開啟附件', '開啟附加檔案',
+        'فتح المرفق', 'باز کردن پیوست', 'منسلکہ کھولیں', 'संलग्नक खोलें', 'अटैचमेंट खोलें', 'সংযুক্তি খুলুন',
+        'öppna bilaga', 'åbn vedhæftning', 'åpne vedlegg', 'avaa liite',
+        'opna viðhengi', 'ava manus', 'atvērt pielikumu', 'atidaryti priedą', 'odpri prilogo',
+        'melléklet megnyitása', 'deschide atașamentul', 'άνοιγμα συνημμένου',
+        'פתיחת קובץ מצורף', 'เปิดไฟล์แนบ', 'mở tệp đính kèm', 'buka lampiran',
+        'buksan ang attachment', 'fungua kiambatisho', 'agor atodiad', 'obre el fitxer adjunt'
+    ];
+    var MAX_PREVIEWS_PER_MESSAGE = 3;
+    var SETTLE_MS = 1000;
+    var FAIL_TTL_MS = 5 * 60 * 1000;
+    var TRANSIENT_FAIL_TTL_MS = 15 * 1000;
+    var SUCCESS_TTL_MS = 30 * 60 * 1000;
+    var MAX_CACHE_ENTRIES = 200;
+    var MAX_CACHE_CHARS = 8 * 1024 * 1024;
+    var MAX_FAILURE_ENTRIES = 1000;
+    var SCAN_DEBOUNCE_MS = 600;
+    var INTERNAL_HOSTS = [
+        'messenger.com', 'facebook.com', 'fbcdn.net', 'fbsbx.com',
+        'fb.com', 'meta.com', 'instagram.com'
+    ];
+    var previewCache = new Map();
+    var cacheChars = 0;
+    var inflight = new Map();
+    var articleSettled = new WeakMap();
+    var articlePending = new WeakMap();
+    var articleAttempted = new WeakMap();
+    var failureUntil = new Map();
+    var scanTimer = null;
+    var scanTimerAt = 0;
+    var initialScanLogged = false;
+    var startupEnabled = window.__mxLinkPreviewsInitialEnabled !== false;
+    // Start paused until the authoritative Rust setting answers, so stale
+    // build-time values or wrong-origin storage cannot enable fetches.
+    var previewsEnabled = false;
+    var settingsSynced = false;
+
+    function log(msg) {
+        try {
+            window.__TAURI__.core.invoke('js_log', { message: '[LinkPreview] ' + msg })
+                .catch(function() {});
+        } catch(_) {}
+    }
+
+    function safeHost(url) {
+        try { return new URL(url).hostname; } catch(_) { return '?'; }
+    }
+
+    function isInternalHost(host) {
+        var h = String(host || '').toLowerCase();
+        for (var i = 0; i < INTERNAL_HOSTS.length; i++) {
+            var d = INTERNAL_HOSTS[i];
+            if (h === d || h.slice(-(d.length + 1)) === '.' + d) return true;
+        }
+        return false;
+    }
+
+    function resolveExternalUrl(href, base) {
+        if (!href) return null;
+        var parsed;
+        try { parsed = new URL(href, base || location.href); } catch(_) { return null; }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+        var host = parsed.hostname.toLowerCase();
+        if ((host === 'l.facebook.com' || host === 'l.messenger.com') && parsed.pathname === '/l.php') {
+            var real = parsed.searchParams.get('u');
+            if (!real) return null;
+            try { parsed = new URL(real); } catch(_) { return null; }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+            host = parsed.hostname.toLowerCase();
+        }
+        if (isInternalHost(host)) return null;
+        return parsed;
+    }
+
+    function isAttachmentAnchor(anchor) {
+        var label = String(anchor.getAttribute('aria-label') || '').trim().toLowerCase();
+        if (!label) return false;
+        for (var i = 0; i < ATTACHMENT_LABEL_PREFIXES.length; i++) {
+            if (label.indexOf(ATTACHMENT_LABEL_PREFIXES[i]) === 0) return true;
+        }
+        return false;
+    }
+
+    function isFallbackAttachment(anchor, urlStr) {
+        if (!anchor) return false;
+        if (anchor.querySelector('img, video')) return false;
+        var anchorUrl = resolveExternalUrl(anchor.getAttribute('href') || '');
+        if (!anchorUrl || anchorUrl.href !== urlStr) return false;
+        var text = String(anchor.textContent || '')
+            .replace(/\s+/g, ' ').trim().toLowerCase();
+        if (!text) return true;
+        var host = safeHost(urlStr).toLowerCase();
+        var bare = host.replace(/^www\./, '');
+        var candidates = [
+            host, bare, 'www.' + bare, urlStr.toLowerCase(),
+            urlStr.replace(/^https?:\/\//i, '').replace(/\/$/, '').toLowerCase()
+        ];
+        return candidates.indexOf(text) >= 0;
+    }
+
+    function findAttachment(article, urlStr) {
+        var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD) || !isAttachmentAnchor(a)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr) return a;
+        }
+        return null;
+    }
+
+    function findFallbackAttachments(article, urlStr) {
+        var out = [];
+        var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD) || !isAttachmentAnchor(a)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr && isFallbackAttachment(a, urlStr)) out.push(a);
+        }
+        return out;
+    }
+
+    function hasNativeRichPreview(article, urlStr) {
+        var anchors = article.querySelectorAll(SELECTOR_ATTACHMENT);
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD) || !isAttachmentAnchor(a)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr && !isFallbackAttachment(a, urlStr)) return true;
+        }
+        return false;
+    }
+
+    function findHiddenAttachments(article, urlStr) {
+        var out = [];
+        // Restoration must not depend on the localized aria-label still
+        // matching: the script owns this marker, so match any anchor we hid.
+        var anchors = article.querySelectorAll('a[href]');
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD)) continue;
+            if (a.getAttribute('data-mx-lp-hidden') !== '1') continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr) out.push(a);
+        }
+        return out;
+    }
+
+    function findPlainLinks(article, urlStr) {
+        var out = [];
+        var links = article.querySelectorAll('a[href]');
+        for (var i = 0; i < links.length; i++) {
+            var a = links[i];
+            if (a.closest(SELECTOR_CARD) || isAttachmentAnchor(a)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u && u.href === urlStr) out.push(a);
+        }
+        return out;
+    }
+
+    function hasCard(article, urlStr) {
+        var cards = article.querySelectorAll(SELECTOR_CARD);
+        for (var i = 0; i < cards.length; i++) {
+            if (cards[i].getAttribute('data-mx-link-preview') === urlStr) return true;
+        }
+        return false;
+    }
+
+    function removeCardsFor(article, urlStr) {
+        var cards = article.querySelectorAll(SELECTOR_CARD);
+        for (var i = 0; i < cards.length; i++) {
+            var card = cards[i];
+            if (card.getAttribute('data-mx-link-preview') === urlStr && card.parentElement) {
+                card.parentElement.removeChild(card);
+            }
+        }
+    }
+
+    function removeStaleCards(article, candidates) {
+        var cards = article.querySelectorAll(SELECTOR_CARD);
+        for (var i = 0; i < cards.length; i++) {
+            var card = cards[i];
+            var cardUrl = card.getAttribute('data-mx-link-preview') || '';
+            if (!cardUrl || !Object.prototype.hasOwnProperty.call(candidates, cardUrl)) {
+                if (card.parentElement) card.parentElement.removeChild(card);
+            }
+        }
+    }
+
+    function restoreHiddenFallbacks(article, urlStr) {
+        var hiddenAnchors = findHiddenAttachments(article, urlStr);
+        for (var i = 0; i < hiddenAnchors.length; i++) restoreFallback(hiddenAnchors[i]);
+    }
+
+    function restoreInvalidHiddenAttachments(article) {
+        var hidden = article.querySelectorAll('[data-mx-lp-hidden="1"]');
+        for (var i = 0; i < hidden.length; i++) {
+            var a = hidden[i];
+            if (a.closest(SELECTOR_CARD)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (!u || !isAttachmentAnchor(a)) restoreFallback(a);
+        }
+    }
+
+    function hideFallback(fallback) {
+        if (!fallback) return;
+        fallback.style.display = 'none';
+        if (fallback.getAttribute('data-mx-lp-hidden') !== '1') {
+            fallback.setAttribute('data-mx-lp-hidden', '1');
+        }
+    }
+
+    function restoreFallback(fallback) {
+        if (!fallback) return;
+        fallback.removeAttribute('data-mx-lp-hidden');
+        fallback.style.display = '';
+    }
+
+    function findBubble(article, target) {
+        var el = target.parentElement;
+        while (el && el !== article) {
+            try {
+                var cs = getComputedStyle(el);
+                var bg = cs.backgroundColor || '';
+                var hasBg = bg && bg !== 'transparent' && !/rgba\(0, 0, 0, 0\)/.test(bg);
+                var radius = parseFloat(cs.borderTopLeftRadius) || 0;
+                if (hasBg || radius > 0) return el;
+            } catch(_) {}
+            el = el.parentElement;
+        }
+        return target.parentElement || article;
+    }
+
+    function ensureStyle() {
+        if (document.getElementById('mx-link-preview-style')) return;
+        var style = document.createElement('style');
+        style.id = 'mx-link-preview-style';
+        style.textContent = [
+            '[data-mx-lp-hidden="1"]{display:none!important;}',
+            '.mx-link-preview{display:flex!important;gap:10px;align-items:stretch;margin-top:8px;padding:8px;border-radius:10px;background:rgba(0,0,0,.06);color:#1c1e21;text-decoration:none;max-width:100%;box-sizing:border-box;overflow:hidden;font-family:inherit;}',
+            '.mx-link-preview:hover{background:rgba(0,0,0,.10);}',
+            '.mx-link-preview__img{width:96px;height:72px;object-fit:cover;border-radius:6px;flex:0 0 auto;background:rgba(0,0,0,.08);}',
+            '.mx-link-preview__body{min-width:0;display:flex;flex-direction:column;justify-content:center;gap:2px;}',
+            '.mx-link-preview__title{font-size:13px;font-weight:600;line-height:1.25;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word;}',
+            '.mx-link-preview__domain,.mx-link-preview__desc{color:rgba(28,30,33,.62);}',
+            '.mx-link-preview__domain{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+            '.mx-link-preview__desc{font-size:12px;line-height:1.25;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;}',
+            '.__fb-dark-mode .mx-link-preview{background:rgba(255,255,255,.10);color:#f0f2f5;}',
+            '.__fb-dark-mode .mx-link-preview:hover{background:rgba(255,255,255,.16);}',
+            '.__fb-dark-mode .mx-link-preview__img{background:rgba(255,255,255,.10);}',
+            '.__fb-dark-mode .mx-link-preview__domain,.__fb-dark-mode .mx-link-preview__desc{color:rgba(240,242,245,.72);}'
+        ].join('');
+        (document.head || document.documentElement).appendChild(style);
+    }
+
+    function openCardExternalFallback(urlStr) {
+        try {
+            var invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+            if (typeof invoke === 'function') {
+                var pending = invoke('open_external', { url: urlStr });
+                if (pending && typeof pending.catch === 'function') {
+                    pending.catch(function() {
+                        try {
+                            window.location.assign(
+                                'https://l.facebook.com/l.php?u=' + encodeURIComponent(urlStr)
+                            );
+                        } catch(_) {}
+                    });
+                    return;
+                }
+            }
+        } catch(_) {}
+        try {
+            window.location.assign(
+                'https://l.facebook.com/l.php?u=' + encodeURIComponent(urlStr)
+            );
+        } catch(_) {}
+    }
+
+    function createCard(preview, urlStr) {
+        ensureStyle();
+        var link = document.createElement('a');
+        link.className = 'mx-link-preview';
+        link.href = preview.url;
+        link.target = '_blank';
+        link.rel = 'noreferrer noopener nofollow';
+        link.setAttribute('data-mx-link-preview', urlStr);
+        var displayHost = safeHost(preview.url).replace(/^www\./, '');
+        link.setAttribute('aria-label', 'Link preview: ' + (preview.title || displayHost) + ' (' + displayHost + ')');
+        link.addEventListener('click', function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            var dest = link.href;
+            try {
+                var parsed = new URL(dest);
+                if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return;
+            } catch(_) { return; }
+            if (typeof window.__mxOpenExternal === 'function') {
+                window.__mxOpenExternal(dest);
+            } else {
+                openCardExternalFallback(dest);
+            }
+        });
+        if (preview.imageDataUrl && /^data:image\/(jpeg|png|webp);base64,/i.test(preview.imageDataUrl)) {
+            var img = document.createElement('img');
+            img.className = 'mx-link-preview__img';
+            img.src = preview.imageDataUrl;
+            img.alt = '';
+            img.loading = 'lazy';
+            img.referrerPolicy = 'no-referrer';
+            link.appendChild(img);
+        }
+        var body = document.createElement('span');
+        body.className = 'mx-link-preview__body';
+        var title = document.createElement('span');
+        title.className = 'mx-link-preview__title';
+        title.textContent = preview.title || displayHost;
+        body.appendChild(title);
+        var domain = document.createElement('span');
+        domain.className = 'mx-link-preview__domain';
+        var siteName = String(preview.siteName || '').trim().replace(/^www\./i, '');
+        domain.textContent = siteName && siteName.toLowerCase() !== displayHost.toLowerCase()
+            ? displayHost + ' · ' + siteName
+            : displayHost;
+        body.appendChild(domain);
+        if (preview.description) {
+            var desc = document.createElement('span');
+            desc.className = 'mx-link-preview__desc';
+            desc.textContent = preview.description;
+            body.appendChild(desc);
+        }
+        link.appendChild(body);
+        return link;
+    }
+
+    function injectPreview(article, urlStr, preview) {
+        if (!article.isConnected || hasCard(article, urlStr)) return;
+        if (article.querySelectorAll(SELECTOR_CARD).length >= MAX_PREVIEWS_PER_MESSAGE) return;
+        if (hasNativeRichPreview(article, urlStr)) return;
+        var fallbacks = findFallbackAttachments(article, urlStr);
+        var plainLinks = findPlainLinks(article, urlStr);
+        var fallback = fallbacks.length > 0 ? fallbacks[0] : null;
+        if (!fallback && plainLinks.length === 0) return;
+        var card = createCard(preview, urlStr);
+        if (fallback && fallback.parentElement) {
+            fallback.parentElement.insertBefore(card, fallback);
+            hideFallback(fallback);
+        } else {
+            var anchor = fallback || plainLinks[0];
+            var bubble = findBubble(article, anchor);
+            bubble.appendChild(card);
+        }
+        log('card injected host=' + safeHost(urlStr) + ' provider=' + (preview.provider || '?'));
+    }
+
+    function cacheEntrySize(entry) {
+        if (entry.status === 'loaded' && entry.preview) {
+            var p = entry.preview;
+            return 256 + String(p.url || '').length + String(p.title || '').length
+                + String(p.description || '').length + String(p.siteName || '').length
+                + String(p.imageDataUrl || '').length + String(p.provider || '').length;
+        }
+        return 128;
+    }
+
+    function cacheDelete(url) {
+        var entry = previewCache.get(url);
+        if (!entry) return;
+        cacheChars -= entry.chars || 0;
+        if (cacheChars < 0) cacheChars = 0;
+        previewCache.delete(url);
+    }
+
+    function recordFailureDeadline(url, until) {
+        failureUntil.delete(url);
+        failureUntil.set(url, until);
+        if (failureUntil.size > MAX_FAILURE_ENTRIES) {
+            var now = Date.now();
+            failureUntil.forEach(function(value, key) {
+                if (now >= value) failureUntil.delete(key);
+            });
+            while (failureUntil.size > MAX_FAILURE_ENTRIES) {
+                var firstKey = failureUntil.keys().next().value;
+                if (firstKey === undefined) break;
+                failureUntil.delete(firstKey);
+            }
+        }
+    }
+
+    function failureDeadlineActive(url) {
+        var until = failureUntil.get(url);
+        if (until === undefined) return false;
+        if (Date.now() >= until) {
+            failureUntil.delete(url);
+            return false;
+        }
+        return true;
+    }
+
+    function cacheSet(url, entry) {
+        var now = Date.now();
+        previewCache.forEach(function(existing, key) {
+            if (!existing) return;
+            var expired =
+                (existing.status === 'loaded' && now - existing.at > SUCCESS_TTL_MS) ||
+                (existing.status === 'failed' && now > existing.until);
+            if (expired) cacheDelete(key);
+        });
+        if (previewCache.has(url)) cacheDelete(url);
+        entry.chars = cacheEntrySize(entry);
+        while (
+            previewCache.size > 0 &&
+            (previewCache.size >= MAX_CACHE_ENTRIES || cacheChars + entry.chars > MAX_CACHE_CHARS)
+        ) {
+            var first = previewCache.keys().next().value;
+            if (first === undefined) break;
+            cacheDelete(first);
+        }
+        previewCache.set(url, entry);
+        cacheChars += entry.chars;
+    }
+
+    function cachedPreview(url) {
+        var entry = previewCache.get(url);
+        if (!entry) return undefined;
+        if (entry.status === 'loaded') {
+            if (Date.now() - entry.at > SUCCESS_TTL_MS) {
+                cacheDelete(url);
+                return undefined;
+            }
+            previewCache.delete(url);
+            previewCache.set(url, entry);
+            return entry.preview;
+        }
+        if (entry.status === 'failed') {
+            if (Date.now() > entry.until) {
+                cacheDelete(url);
+                return undefined;
+            }
+            previewCache.delete(url);
+            previewCache.set(url, entry);
+            return null;
+        }
+        return undefined;
+    }
+
+    function fetchPreview(url) {
+        if (!previewsEnabled) return Promise.resolve(null);
+        var cached = cachedPreview(url);
+        if (cached !== undefined) return Promise.resolve(cached);
+        if (inflight.has(url)) return inflight.get(url);
+        var invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+        if (typeof invoke !== 'function') {
+            cacheSet(url, { status: 'failed', until: Date.now() + FAIL_TTL_MS });
+            log('failed host=' + safeHost(url) + ' reason=no-ipc');
+            return Promise.resolve(null);
+        }
+        var started = Date.now();
+        var raw;
+        try {
+            raw = invoke('fetch_link_preview', { url: url });
+        } catch(err) {
+            cacheSet(url, { status: 'failed', until: Date.now() + FAIL_TTL_MS });
+            log('failed host=' + safeHost(url) + ' reason=' + String(err).slice(0, 80));
+            return Promise.resolve(null);
+        }
+        if (!raw || typeof raw.then !== 'function') {
+            cacheSet(url, { status: 'failed', until: Date.now() + FAIL_TTL_MS });
+            log('failed host=' + safeHost(url) + ' reason=non-promise');
+            return Promise.resolve(null);
+        }
+        var pending = raw.then(function(res) {
+            if (!res || !res.title || res.provider === 'fallback') throw new Error('empty preview');
+            var preview = {
+                url: res.url || url,
+                title: String(res.title),
+                description: res.description ? String(res.description) : '',
+                siteName: res.siteName ? String(res.siteName) : '',
+                imageDataUrl: res.imageDataUrl ? String(res.imageDataUrl) : '',
+                provider: res.provider ? String(res.provider) : ''
+            };
+            cacheSet(url, { status: 'loaded', preview: preview, at: Date.now() });
+            failureUntil.delete(url);
+            log('loaded host=' + safeHost(url) + ' provider=' + preview.provider + ' ms=' + (Date.now() - started) + ' img=' + (preview.imageDataUrl ? 1 : 0));
+            return preview;
+        }).catch(function(err) {
+            var reason = String(err);
+            if (reason.indexOf('link previews disabled') >= 0) {
+                log('skipped host=' + safeHost(url) + ' reason=disabled');
+                setLinkPreviewsEnabled(false);
+                return null;
+            }
+            var transient = reason.indexOf('timeout') >= 0
+                || reason.indexOf('timed out') >= 0 || reason.indexOf('queue') >= 0;
+            var until = Date.now() + (transient ? TRANSIENT_FAIL_TTL_MS : FAIL_TTL_MS);
+            cacheSet(url, { status: 'failed', until: until });
+            recordFailureDeadline(url, until);
+            log('failed host=' + safeHost(url) + ' reason=' + reason.slice(0, 80));
+            return null;
+        }).then(function(res) {
+            inflight.delete(url);
+            scheduleScan(0);
+            return res;
+        });
+        inflight.set(url, pending);
+        return pending;
+    }
+
+    function articleSettleMap(article) {
+        var map = articleSettled.get(article);
+        if (!map) {
+            map = Object.create(null);
+            articleSettled.set(article, map);
+        }
+        return map;
+    }
+
+    function articlePendingSet(article) {
+        var set = articlePending.get(article);
+        if (!set) {
+            set = new Set();
+            articlePending.set(article, set);
+        }
+        return set;
+    }
+
+    function articleAttemptedSet(article) {
+        var set = articleAttempted.get(article);
+        if (!set) {
+            set = new Set();
+            articleAttempted.set(article, set);
+        }
+        return set;
+    }
+
+    function scanArticle(article) {
+        if (!previewsEnabled || !article || article.nodeType !== 1 || !article.isConnected) return;
+        var now = Date.now();
+        var settleMap = articleSettleMap(article);
+        var pendingSet = articlePendingSet(article);
+        var attemptedSet = articleAttemptedSet(article);
+        var candidates = Object.create(null);
+        var anchors = article.querySelectorAll('a[href]');
+        for (var i = 0; i < anchors.length; i++) {
+            var a = anchors[i];
+            if (a.closest(SELECTOR_CARD) || isAttachmentAnchor(a)) continue;
+            var u = resolveExternalUrl(a.getAttribute('href') || '');
+            if (u) candidates[u.href] = true;
+        }
+        var atts = article.querySelectorAll(SELECTOR_ATTACHMENT);
+        for (var j = 0; j < atts.length; j++) {
+            var att = atts[j];
+            if (att.closest(SELECTOR_CARD) || !isAttachmentAnchor(att)) continue;
+            var au = resolveExternalUrl(att.getAttribute('href') || '');
+            if (au) candidates[au.href] = true;
+        }
+        attemptedSet.forEach(function(attemptedUrl) {
+            if (!Object.prototype.hasOwnProperty.call(candidates, attemptedUrl)) {
+                attemptedSet.delete(attemptedUrl);
+            }
+        });
+        removeStaleCards(article, candidates);
+        restoreInvalidHiddenAttachments(article);
+        var waitMin = 0;
+        function noteWait(ms) {
+            var clamped = Math.max(50, Math.min(1100, ms));
+            if (waitMin === 0 || clamped < waitMin) waitMin = clamped;
+        }
+        Object.keys(candidates).forEach(function(url) {
+            if (hasNativeRichPreview(article, url)) {
+                removeCardsFor(article, url);
+                var hiddenAnchors = findHiddenAttachments(article, url);
+                for (var d = 0; d < hiddenAnchors.length; d++) {
+                    if (!isFallbackAttachment(hiddenAnchors[d], url)) restoreFallback(hiddenAnchors[d]);
+                }
+                var fallbackAnchors = findFallbackAttachments(article, url);
+                for (var f = 0; f < fallbackAnchors.length; f++) {
+                    if (fallbackAnchors[f].getAttribute('data-mx-lp-hidden') === '1') hideFallback(fallbackAnchors[f]);
+                }
+                return;
+            }
+            if (hasCard(article, url)) {
+                var fallbackAnchors = findFallbackAttachments(article, url);
+                for (var h = 0; h < fallbackAnchors.length; h++) hideFallback(fallbackAnchors[h]);
+                return;
+            }
+            // Neither a card nor a native rich preview remains for this URL:
+            // restore any anchor hidden for a now-gone card before waiting or
+            // retrying, so a failed refetch never leaves the original hidden.
+            restoreHiddenFallbacks(article, url);
+            var att = findAttachment(article, url);
+            if (att && !isFallbackAttachment(att, url)) return;
+            var links = findPlainLinks(article, url);
+            if (!att && links.length === 0) return;
+            var firstSeen = settleMap[url];
+            if (firstSeen === undefined) {
+                settleMap[url] = now;
+                noteWait(SETTLE_MS + 50);
+                return;
+            }
+            var elapsed = now - firstSeen;
+            if (elapsed < SETTLE_MS) {
+                noteWait(SETTLE_MS - elapsed + 20);
+                return;
+            }
+            if (pendingSet.has(url)) return;
+            var cached = cachedPreview(url);
+            if (cached === null) return;
+            var cardCount = article.querySelectorAll(SELECTOR_CARD).length;
+            var slots = MAX_PREVIEWS_PER_MESSAGE - cardCount - pendingSet.size;
+            if (slots <= 0) return;
+            if (cached && typeof cached === 'object') {
+                injectPreview(article, url, cached);
+                return;
+            }
+            if (failureDeadlineActive(url)) return;
+            if (attemptedSet.has(url)) return;
+            if (attemptedSet.size >= MAX_PREVIEWS_PER_MESSAGE) return;
+            attemptedSet.add(url);
+            pendingSet.add(url);
+            var settle = function() {
+                pendingSet.delete(url);
+                scheduleScan(0);
+            };
+            fetchPreview(url).then(function(preview) {
+                try {
+                    if (preview && previewsEnabled && article.isConnected) {
+                        injectPreview(article, url, preview);
+                    }
+                } catch(_) {
+                    log('inject error host=' + safeHost(url));
+                } finally {
+                    settle();
+                }
+            }, settle);
+        });
+        if (waitMin > 0) scheduleScan(waitMin);
+    }
+
+    function scanAll() {
+        scanTimer = null;
+        scanTimerAt = 0;
+        if (!previewsEnabled) return;
+        try {
+            var articles = document.querySelectorAll(SELECTOR_ARTICLE);
+            for (var i = 0; i < articles.length; i++) scanArticle(articles[i]);
+            if (!initialScanLogged && articles.length > 0) {
+                initialScanLogged = true;
+                log('initial scan articles=' + articles.length);
+            }
+        } catch(e) {
+            log('scan error ' + String(e).slice(0, 120));
+        }
+    }
+
+    function scheduleScan(delay) {
+        if (!previewsEnabled) return;
+        var ms = typeof delay === 'number' && delay >= 0 ? delay : SCAN_DEBOUNCE_MS;
+        var due = Date.now() + ms;
+        if (scanTimer !== null) {
+            if (scanTimerAt <= due) return;
+            clearTimeout(scanTimer);
+            scanTimer = null;
+        }
+        scanTimerAt = due;
+        scanTimer = setTimeout(scanAll, ms);
+    }
+
+    function setLinkPreviewsEnabled(enabled) {
+        settingsSynced = true;
+        previewsEnabled = !!enabled;
+        if (scanTimer !== null) {
+            clearTimeout(scanTimer);
+            scanTimer = null;
+            scanTimerAt = 0;
+        }
+        if (previewsEnabled) {
+            previewCache.forEach(function(entry, key) {
+                if (entry && entry.status === 'failed') cacheDelete(key);
+            });
+            failureUntil.clear();
+            try {
+                var allArticles = document.querySelectorAll(SELECTOR_ARTICLE);
+                for (var a = 0; a < allArticles.length; a++) {
+                    articleAttempted.delete(allArticles[a]);
+                }
+            } catch(_) {}
+            scheduleScan(0);
+            return;
+        }
+        try {
+            var articles = document.querySelectorAll(SELECTOR_ARTICLE);
+            for (var i = 0; i < articles.length; i++) {
+                var cards = articles[i].querySelectorAll(SELECTOR_CARD);
+                for (var c = 0; c < cards.length; c++) {
+                    if (cards[c].parentElement) cards[c].parentElement.removeChild(cards[c]);
+                }
+                var hidden = articles[i].querySelectorAll('[data-mx-lp-hidden="1"]');
+                for (var h = 0; h < hidden.length; h++) restoreFallback(hidden[h]);
+            }
+        } catch(_) {}
+    }
+    window.__mxSetLinkPreviewsEnabled = setLinkPreviewsEnabled;
+
+    function syncPreviewSetting() {
+        try {
+            var invoke = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke;
+            if (typeof invoke === 'function') {
+                var pending = invoke('get_link_previews_enabled');
+                if (pending && typeof pending.then === 'function') {
+                    pending.then(function(value) {
+                        if (settingsSynced) return;
+                        setLinkPreviewsEnabled(
+                            typeof value === 'boolean' ? value : startupEnabled
+                        );
+                    }).catch(function() {
+                        if (!settingsSynced) setLinkPreviewsEnabled(startupEnabled);
+                    });
+                    return;
+                }
+            }
+        } catch(_) {}
+        if (!settingsSynced) setLinkPreviewsEnabled(startupEnabled);
+    }
+
+    function startObserver() {
+        try {
+            var obs = new MutationObserver(function(muts) {
+                for (var i = 0; i < muts.length; i++) {
+                    var m = muts[i];
+                    if (m.type === 'childList' && (m.addedNodes.length || m.removedNodes.length)) {
+                        scheduleScan(SCAN_DEBOUNCE_MS);
+                        return;
+                    }
+                    if (m.type === 'characterData') {
+                        var textParent = m.target && m.target.parentElement;
+                        if (textParent) {
+                            if (textParent.closest(SELECTOR_CARD)) continue;
+                            if (textParent.closest(SELECTOR_ARTICLE)) {
+                                scheduleScan(SCAN_DEBOUNCE_MS);
+                                return;
+                            }
+                        }
+                    }
+                    if (m.type === 'attributes') {
+                        if (m.attributeName === 'data-mx-lp-hidden') {
+                            if (m.target.getAttribute('data-mx-lp-hidden') !== '1') {
+                                scheduleScan(SCAN_DEBOUNCE_MS);
+                                return;
+                            }
+                        } else if (m.attributeName === 'href' || m.attributeName === 'aria-label') {
+                            if (m.target && typeof m.target.closest === 'function'
+                                    && !m.target.closest(SELECTOR_CARD)
+                                    && m.target.closest(SELECTOR_ARTICLE)) {
+                                scheduleScan(SCAN_DEBOUNCE_MS);
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+            obs.observe(document.documentElement || document, {
+                childList: true, subtree: true,
+                characterData: true,
+                attributes: true,
+                attributeFilter: ['data-mx-lp-hidden', 'href', 'aria-label']
+            });
+        } catch(e) {
+            log('observer install failed');
+        }
+        scheduleScan(250);
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', startObserver);
+    } else {
+        startObserver();
+    }
+    syncPreviewSetting();
+    window.addEventListener('popstate', function() { scheduleScan(250); });
+})();
+"#;
+
+/// Returns the link-preview initialization script with the startup setting
+/// embedded as a fallback disabled state. The script stays injected so the
+/// menu toggle can pause/resume it live; on every page load the script also
+/// queries the Rust `get_link_previews_enabled` command for the authoritative
+/// persisted setting (origin-independent, unlike sessionStorage).
+fn build_link_preview_script(enabled: bool) -> String {
+    format!(
+        "window.__mxLinkPreviewsInitialEnabled = {};\n{}",
+        if enabled { "true" } else { "false" },
+        LINK_PREVIEW_SCRIPT
+    )
+}
+
+/// Script evaluated in the main window to apply a menu toggle live. The
+/// persisted setting is the source of truth for future page loads.
+fn build_link_preview_toggle_script(enabled: bool) -> String {
+    format!(
+        "if (typeof window.__mxSetLinkPreviewsEnabled === 'function') {{ window.__mxSetLinkPreviewsEnabled({}); }}",
+        if enabled { "true" } else { "false" }
+    )
+}
+
+/// Persist the preview toggle and apply it live only after the save succeeds.
+/// A failed save returns an error so the menu item can roll back its checkbox
+/// instead of showing a privacy opt-out that would not survive restart.
+fn apply_link_previews_toggle(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    let mut settings = services::auth::load_settings(app).unwrap_or_default();
+    settings.link_previews_enabled = enabled;
+    services::auth::save_settings(app, &settings)?;
+    if let Some(wv) = app.get_webview_window("main") {
+        let script = build_link_preview_toggle_script(enabled);
+        if let Err(e) = wv.eval(&script) {
+            log::warn!("[MessengerX][LinkPreview] toggle eval failed: {e}");
+        }
+    }
+    Ok(())
+}
+
 /// Overrides `window.open()` to intercept external links that Messenger opens
 /// in a new tab/window.  Messenger is a React SPA that calls `window.open()`
 /// for external URLs rather than navigating the main frame, so the Tauri
@@ -2801,6 +3645,11 @@ const WINDOW_OPEN_OVERRIDE_SCRIPT: &str = r#"
             openExternalFallback(urlStr, 'invoke threw: ' + e);
         }
     }
+
+    // Injected preview cards live in message articles and may point at
+    // allowlisted hosts such as docs.google.com. Their click listener needs
+    // the same open_external + link-shim fallback path used by external links.
+    window.__mxOpenExternal = openExternal;
 
     // -----------------------------------------------------------------------
     // 1. window.open() override
@@ -4348,8 +5197,24 @@ const SNAPSHOT_TRIGGER_SCRIPT: &str = r#"
         if (!navigator.onLine) return;
         var url = window.location.href;
         if (url.indexOf('messenger.com') === -1) return;
-        var html = document.documentElement.outerHTML;
-        window.__TAURI__.core.invoke('save_snapshot', { html: html, url: url });
+        // Serialize a clone without injected preview cards/thumbnails and
+        // restore fallback anchors hidden for them so cached snapshots stay
+        // small and do not persist inline data: images.
+        var root = document.documentElement.cloneNode(true);
+        var cards = root.querySelectorAll('[data-mx-link-preview]');
+        for (var i = 0; i < cards.length; i++) {
+            if (cards[i].parentElement) cards[i].parentElement.removeChild(cards[i]);
+        }
+        var style = root.querySelector('#mx-link-preview-style');
+        if (style && style.parentElement) style.parentElement.removeChild(style);
+        var hidden = root.querySelectorAll('[data-mx-lp-hidden="1"]');
+        for (var j = 0; j < hidden.length; j++) {
+            hidden[j].removeAttribute('data-mx-lp-hidden');
+            hidden[j].style.display = '';
+        }
+        var html = root.outerHTML;
+        window.__TAURI__.core.invoke('save_snapshot', { html: html, url: url })
+            .catch(function() {});
     } catch(e) { console.error('[MessengerX] Failed to save snapshot:', e); }
 })();
 "#;
@@ -5496,6 +6361,8 @@ pub fn run() {
             commands::load_snapshot,
             commands::clear_all_data,
             commands::open_external,
+            commands::fetch_link_preview,
+            commands::get_link_previews_enabled,
             commands::set_zoom,
             commands::get_zoom,
             commands::check_for_update,
@@ -5813,6 +6680,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Build the appearance override script (overrides window.matchMedia so
     // that prefers-color-scheme queries return the forced mode).
     let appearance_script = build_appearance_script(&settings.appearance);
+    let link_preview_script = build_link_preview_script(settings.link_previews_enabled);
 
     // ------------------------------------------------------------------
     // 4. Build the main window programmatically.
@@ -5854,7 +6722,8 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .initialization_script(&appearance_script)
         .initialization_script(CALL_COMPAT_SCRIPT)
         .initialization_script(CALL_BUTTON_UNLOCK_SCRIPT)
-        .initialization_script(WINDOW_OPEN_OVERRIDE_SCRIPT);
+        .initialization_script(WINDOW_OPEN_OVERRIDE_SCRIPT)
+        .initialization_script(&link_preview_script);
 
     // On Linux, inject the Visibility API shim so that Rust can push the real
     // focus state and Messenger correctly fires desktop notifications when the
@@ -7276,6 +8145,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 .checked(settings.auto_update)
                 .build(app)?;
 
+        let link_previews_item =
+            CheckMenuItemBuilder::with_id("link_previews_enabled", &tr.settings_link_previews)
+                .checked(settings.link_previews_enabled)
+                .build(app)?;
+
         // Action items
         let check_update_item =
             MenuItemBuilder::with_id("check_update", &tr.settings_check_update).build(app)?;
@@ -7314,6 +8188,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .item(&autostart_item)
             .item(&start_minimized_item)
             .item(&auto_update_item)
+            .item(&link_previews_item)
             .item(&sep5)
             .item(&check_update_item)
             .item(&view_logs_item)
@@ -7334,6 +8209,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let autostart_c = autostart_item.clone();
         let start_minimized_c = start_minimized_item.clone();
         let auto_update_c = auto_update_item.clone();
+        let link_previews_c = link_previews_item.clone();
         let zoom_checks_c = zoom_checks.clone();
         let appearance_system_c = appearance_system_item.clone();
         let appearance_dark_c = appearance_dark_item.clone();
@@ -7480,6 +8356,18 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                                 services::auth::load_settings(handle).unwrap_or_default();
                             s.auto_update = checked;
                             let _ = services::auth::save_settings(handle, &s);
+                        }
+                    }
+
+                    // ---- Toggle: automatic link previews ----
+                    "link_previews_enabled" => {
+                        if let Ok(checked) = link_previews_c.is_checked() {
+                            if let Err(e) = apply_link_previews_toggle(handle, checked) {
+                                log::warn!(
+                                    "[MessengerX][LinkPreview] toggle save failed: {e}"
+                                );
+                                let _ = link_previews_c.set_checked(!checked);
+                            }
                         }
                     }
 
@@ -7678,6 +8566,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = notification_sound_c.set_checked(defaults.notification_sound);
                         let _ = start_minimized_c.set_checked(defaults.start_minimized);
                         let _ = auto_update_c.set_checked(defaults.auto_update);
+                        let _ = link_previews_c.set_checked(defaults.link_previews_enabled);
 
                         // Reset zoom to 100 %.
                         for zitem in &zoom_checks_c {
@@ -7828,6 +8717,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 .checked(settings.auto_update)
                 .build(app)?;
 
+        let link_previews_item =
+            CheckMenuItemBuilder::with_id("link_previews_enabled", &tr.settings_link_previews)
+                .checked(settings.link_previews_enabled)
+                .build(app)?;
+
         let check_update_item =
             MenuItemBuilder::with_id("check_update", &tr.settings_check_update).build(app)?;
 
@@ -7877,6 +8771,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             .item(&autostart_item)
             .item(&start_minimized_item)
             .item(&auto_update_item)
+            .item(&link_previews_item)
             .item(&check_update_item)
             .item(&sep6)
             .item(&view_logs_item)
@@ -7914,6 +8809,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let autostart_c = autostart_item.clone();
         let start_minimized_c = start_minimized_item.clone();
         let auto_update_c = auto_update_item.clone();
+        let link_previews_c = link_previews_item.clone();
         let zoom_checks_c = zoom_checks.clone();
         let appearance_system_c = appearance_system_item.clone();
         let appearance_dark_c = appearance_dark_item.clone();
@@ -8031,6 +8927,16 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                         let mut s = services::auth::load_settings(&h).unwrap_or_default();
                         s.auto_update = checked;
                         let _ = services::auth::save_settings(&h, &s);
+                    }
+                }
+
+                // ---- Toggle: automatic link previews ----
+                "link_previews_enabled" => {
+                    if let Ok(checked) = link_previews_c.is_checked() {
+                        if let Err(e) = apply_link_previews_toggle(&h, checked) {
+                            log::warn!("[MessengerX][LinkPreview] toggle save failed: {e}");
+                            let _ = link_previews_c.set_checked(!checked);
+                        }
                     }
                 }
 
@@ -8194,6 +9100,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = notification_sound_c.set_checked(defaults.notification_sound);
                     let _ = start_minimized_c.set_checked(defaults.start_minimized);
                     let _ = auto_update_c.set_checked(defaults.auto_update);
+                    let _ = link_previews_c.set_checked(defaults.link_previews_enabled);
 
                     // Reset zoom to 100 %.
                     for zitem in &zoom_checks_c {
@@ -8395,10 +9302,19 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let link_preview_script_label = if settings.link_previews_enabled {
+        "linkPreview"
+    } else {
+        "linkPreview(disabled)"
+    };
+    let scripts_summary = format!(
+        "notif,unread,diag,audio,mediaErr,mediaLoad,dragDrop,gifDebug,consoleErr,network,websocket,perf,offline,zoom,scroll,appearance,call,callUnlock,windowOpen,{}",
+        link_preview_script_label
+    );
     log::info!(
         "[MessengerX][Boot] setup_app complete (t={}ms) scripts=\"{}\" zoom={} appearance={:?} online={}",
         setup_started.elapsed().as_millis(),
-        "notif,unread,diag,audio,mediaErr,mediaLoad,dragDrop,gifDebug,consoleErr,network,websocket,perf,offline,zoom,scroll,appearance,call,callUnlock,windowOpen",
+        scripts_summary,
         zoom_level,
         settings.appearance,
         is_online
@@ -8412,6 +9328,15 @@ fn setup_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    fn production_source() -> &'static str {
+        const SOURCE: &str = include_str!("lib.rs");
+        let marker = "\n#[cfg(test)]\nmod tests";
+        match SOURCE.find(marker) {
+            Some(index) => &SOURCE[..index],
+            None => SOURCE,
+        }
+    }
+
     mod diagnostic_telemetry {
         use super::super::{DIAGNOSTIC_TELEMETRY_SCRIPT, NETWORK_LOGGER_SCRIPT};
 
@@ -8500,9 +9425,10 @@ mod tests {
         use super::super::{
             AUDIO_HOOK_SCRIPT, CALL_BUTTON_UNLOCK_SCRIPT, CALL_COMPAT_SCRIPT,
             CONSOLE_ERROR_LOGGER_SCRIPT, DIAGNOSTIC_TELEMETRY_SCRIPT, DRAG_DROP_LOGGER_SCRIPT,
-            GIF_DEBUG_SCRIPT, MEDIA_ERROR_LOGGER_SCRIPT, MEDIA_LOAD_LOGGER_SCRIPT,
-            NETWORK_LOGGER_SCRIPT, NOTIFICATION_OVERRIDE_SCRIPT, PERFORMANCE_LOGGER_SCRIPT,
-            UNREAD_OBSERVER_SCRIPT, WEBSOCKET_LOGGER_SCRIPT, WINDOW_OPEN_OVERRIDE_SCRIPT,
+            GIF_DEBUG_SCRIPT, LINK_PREVIEW_SCRIPT, MEDIA_ERROR_LOGGER_SCRIPT,
+            MEDIA_LOAD_LOGGER_SCRIPT, NETWORK_LOGGER_SCRIPT, NOTIFICATION_OVERRIDE_SCRIPT,
+            PERFORMANCE_LOGGER_SCRIPT, UNREAD_OBSERVER_SCRIPT, WEBSOCKET_LOGGER_SCRIPT,
+            WINDOW_OPEN_OVERRIDE_SCRIPT,
         };
 
         // Linux-only script; gated import to keep macOS/Windows test builds warning-free.
@@ -8540,6 +9466,7 @@ mod tests {
                 ("call-compat", CALL_COMPAT_SCRIPT),
                 ("call-unlock", CALL_BUTTON_UNLOCK_SCRIPT),
                 ("window-open", WINDOW_OPEN_OVERRIDE_SCRIPT),
+                ("link-preview", LINK_PREVIEW_SCRIPT),
                 ("diagnostic", DIAGNOSTIC_TELEMETRY_SCRIPT),
                 ("audio", AUDIO_HOOK_SCRIPT),
                 ("media-error", MEDIA_ERROR_LOGGER_SCRIPT),
@@ -9670,6 +10597,398 @@ mod tests {
             assert!(
                 LOGOUT_CLEAR_SCRIPT.trim_end().ends_with(")();"),
                 "logout script IIFE must end with )();"
+            );
+        }
+    }
+
+    mod link_preview_script {
+        use super::super::{
+            build_link_preview_script, build_link_preview_toggle_script, LINK_PREVIEW_SCRIPT,
+            SNAPSHOT_TRIGGER_SCRIPT, WINDOW_OPEN_OVERRIDE_SCRIPT,
+        };
+
+        #[test]
+        fn scopes_to_message_articles_and_ignores_internal_hosts() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("var SELECTOR_ARTICLE = '[role=\"article\"]';"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("var SELECTOR_ATTACHMENT = 'a[href][aria-label]';")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("var ATTACHMENT_LABEL_PREFIXES = ["));
+            for localized_prefix in [
+                "'open attachment'",
+                "'otevřít přílohu'",
+                "'anhang öffnen'",
+                "'ouvrir la pièce jointe'",
+                "'abrir archivo adjunto'",
+            ] {
+                assert!(
+                    LINK_PREVIEW_SCRIPT.contains(localized_prefix),
+                    "missing localized attachment prefix {localized_prefix}"
+                );
+            }
+            // Attachment lookups filter through the locale-aware predicate;
+            // hidden-anchor restoration instead matches any marked anchor so a
+            // changed aria-label cannot strand a hidden attachment.
+            assert_eq!(
+                LINK_PREVIEW_SCRIPT
+                    .matches("!isAttachmentAnchor(a)")
+                    .count(),
+                4
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("!isAttachmentAnchor(att)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function findHiddenAttachments(article, urlStr)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("// Restoration must not depend on the localized aria-label still"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("label.indexOf(ATTACHMENT_LABEL_PREFIXES[i]) === 0")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("'messenger.com'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("'facebook.com'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("'fbcdn.net'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("'fbsbx.com'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.invoke"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains("invoke('fetch_link_preview', { url: url })"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("res.provider === 'fallback'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (!res || !res.title"));
+        }
+
+        #[test]
+        fn detects_fallback_attachments_and_skips_rich_previews() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("function isFallbackAttachment(anchor, urlStr)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("anchor.querySelector('img, video')"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("if (att && !isFallbackAttachment(att, url)) return;")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("fallback.style.display = 'none';"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("fallback.setAttribute('data-mx-lp-hidden', '1');")
+            );
+        }
+
+        #[test]
+        fn reconciles_native_rich_previews_and_hides_fallbacks_durably() {
+            // CSS attribute rule keeps hidden fallbacks hidden even if inline
+            // styles are touched or a card is removed/re-inserted.
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("[data-mx-lp-hidden=\"1\"]{display:none!important;}")
+            );
+            // Multi-attachment awareness: any non-fallback attachment for the
+            // URL wins over the injected card (a hidden fallback must not mask
+            // a newly-arrived native rich preview).
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("function findFallbackAttachments(article, urlStr)")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("function hasNativeRichPreview(article, urlStr)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function removeCardsFor(article, urlStr)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function restoreFallback(fallback)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function hideFallback(fallback)"));
+            // A hidden anchor that React upgraded in place (img/video added) is
+            // no longer classified as fallback, so restoring must also unhide
+            // attachments still carrying our data-mx-lp-hidden marker.
+            assert!(LINK_PREVIEW_SCRIPT.contains("function findHiddenAttachments(article, urlStr)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("if (a.getAttribute('data-mx-lp-hidden') !== '1') continue;"));
+            // Every attachment anchor URL is a reconciliation candidate (not
+            // only fallbacks) so a rich anchor that appeared in place of, or
+            // next to, a fallback still reaches hasNativeRichPreview.
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (au) candidates[au.href] = true;"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains(
+                "if (au && isFallbackAttachment(att, au.href)) candidates[au.href] = true;"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (hasCard(article, url)) {"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (hasNativeRichPreview(article, url)) {"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("removeCardsFor(article, url);"));
+            // In-place upgraded hidden anchors (no longer fallback-classified)
+            // are restored, while pure fallback anchors coexisting with a
+            // native rich preview stay hidden instead of being revealed.
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "if (!isFallbackAttachment(hiddenAnchors[d], url)) restoreFallback(hiddenAnchors[d]);"
+            ));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("restorable"));
+            // Only re-hide remnants of a card we injected (already marked
+            // hidden); never hide a visible native fallback we did not hide.
+            assert!(!LINK_PREVIEW_SCRIPT.contains(
+                "for (var f = 0; f < fallbackAnchors.length; f++) hideFallback(fallbackAnchors[f]);"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "if (fallbackAnchors[f].getAttribute('data-mx-lp-hidden') === '1') hideFallback(fallbackAnchors[f]);"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains("hideFallback(fallbackAnchors[f]);"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("if (hasNativeRichPreview(article, urlStr)) return;")
+            );
+            // Existing card + stripped hidden attribute: re-hide every matching
+            // fallback without refetching.
+            assert!(LINK_PREVIEW_SCRIPT.contains("hideFallback(fallbackAnchors[h]);"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("if (fallback.getAttribute('data-mx-lp-hidden') !== '1') {"));
+            // Observer watches the hidden attribute so React stripping it
+            // triggers a reconciliation scan, plus in-place attachment
+            // text/href/aria-label changes inside message articles.
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("attributeFilter: ['data-mx-lp-hidden', 'href', 'aria-label']"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("characterData: true"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("m.type === 'characterData'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("m.attributeName === 'data-mx-lp-hidden'"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("m.attributeName === 'href' || m.attributeName === 'aria-label'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("textParent.closest(SELECTOR_ARTICLE)"));
+            // Stale cards are removed when a message edit replaces its links.
+            assert!(LINK_PREVIEW_SCRIPT.contains("function removeStaleCards(article, candidates)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("Object.prototype.hasOwnProperty.call(candidates, cardUrl)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("removeStaleCards(article, candidates);"));
+            // When neither a card nor a native rich preview remains, hidden
+            // fallback anchors are restored before waiting/retrying. Marked
+            // anchors whose URL/label no longer qualifies are restored too.
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("function restoreHiddenFallbacks(article, urlStr)")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("restoreHiddenFallbacks(article, url);"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("function restoreInvalidHiddenAttachments(article)")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("restoreInvalidHiddenAttachments(article);"));
+            // Per-message distinct attempted URLs include failures; failure
+            // deadlines live outside the evictable preview cache; resolved
+            // previews inject immediately before cache eviction.
+            assert!(LINK_PREVIEW_SCRIPT.contains("var articleAttempted = new WeakMap();"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("var failureUntil = new Map();"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function recordFailureDeadline(url, until)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function failureDeadlineActive(url)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (attemptedSet.has(url)) return;"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("if (attemptedSet.size >= MAX_PREVIEWS_PER_MESSAGE) return;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("fetchPreview(url).then(function(preview) {"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("injectPreview(article, url, preview);"));
+            // Snapshots serialize a cleaned clone: no cards/thumbnails/style
+            // and hidden fallback anchors restored.
+            assert!(SNAPSHOT_TRIGGER_SCRIPT.contains("document.documentElement.cloneNode(true)"));
+            assert!(SNAPSHOT_TRIGGER_SCRIPT.contains("removeChild(cards[i])"));
+            assert!(SNAPSHOT_TRIGGER_SCRIPT.contains("removeChild(style)"));
+            assert!(
+                SNAPSHOT_TRIGGER_SCRIPT.contains("hidden[j].removeAttribute('data-mx-lp-hidden')")
+            );
+            assert!(SNAPSHOT_TRIGGER_SCRIPT.contains("hidden[j].style.display = '';"));
+        }
+
+        #[test]
+        fn injects_idempotent_cards_with_safe_rendering() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("var SELECTOR_CARD = '[data-mx-link-preview]';"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function createCard(preview, urlStr)"));
+            // Marker uses the normalized scan key URL so reconciliation by
+            // URL key stays idempotent even when provider echoes a variant.
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("link.setAttribute('data-mx-link-preview', urlStr);")
+            );
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("/^data:image\\/(jpeg|png|webp);base64,/i.test(preview.imageDataUrl)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("var displayHost = safeHost(preview.url).replace(/^www\\./, '');"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("title.textContent = preview.title || displayHost;")
+            );
+            // Never let a page-supplied siteName replace the real hostname.
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "var siteName = String(preview.siteName || '').trim().replace(/^www\\./i, '');"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                "domain.textContent = siteName && siteName.toLowerCase() !== displayHost.toLowerCase()"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains("? displayHost + ' · ' + siteName"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("domain.textContent = preview.siteName ||"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("desc.textContent = preview.description;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("MAX_PREVIEWS_PER_MESSAGE = 3"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("SETTLE_MS = 1000"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("innerHTML"));
+            // Preview cards route clicks through open_external + link-shim
+            // fallback, so allowlisted hosts (docs.google.com) open externally.
+            assert!(WINDOW_OPEN_OVERRIDE_SCRIPT.contains("window.__mxOpenExternal = openExternal;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("link.addEventListener('click', function(e) {"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("window.__mxOpenExternal(dest)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("openCardExternalFallback(dest)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("invoke('open_external', { url: urlStr })"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("'https://l.facebook.com/l.php?u=' + encodeURIComponent(urlStr)"));
+        }
+
+        #[test]
+        fn card_styles_respect_light_and_dark_theme() {
+            // Explicit palette instead of color:inherit — the card can be
+            // attached outside Messenger's colored text span and otherwise
+            // inherits dark text on the dark theme card background.
+            assert!(LINK_PREVIEW_SCRIPT.contains("background:rgba(0,0,0,.06);color:#1c1e21;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                ".__fb-dark-mode .mx-link-preview{background:rgba(255,255,255,.10);color:#f0f2f5;}"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                ".__fb-dark-mode .mx-link-preview:hover{background:rgba(255,255,255,.16);}"
+            ));
+            assert!(LINK_PREVIEW_SCRIPT.contains(
+                ".__fb-dark-mode .mx-link-preview__domain,.__fb-dark-mode .mx-link-preview__desc{color:rgba(240,242,245,.72);}"
+            ));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("color:inherit"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("opacity:.7"));
+        }
+
+        #[test]
+        fn shields_clicks_from_dom_traversal_and_reuses_cache() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("target = '_blank'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("rel = 'noreferrer noopener nofollow'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("SUCCESS_TTL_MS = 30 * 60 * 1000"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("FAIL_TTL_MS = 5 * 60 * 1000"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("TRANSIENT_FAIL_TTL_MS = 15 * 1000"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("reason.indexOf('link previews disabled') >= 0"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("reason.indexOf('timeout') >= 0"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("reason.indexOf('timed out') >= 0"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("reason.indexOf('queue') >= 0"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("inflight.has(url)"));
+            // findBubble must return the NEAREST ancestor with background or
+            // border radius instead of overwriting with outer ancestors.
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (hasBg || radius > 0) return el;"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("best = el"));
+        }
+
+        #[test]
+        fn bounds_cache_memory_prunes_expired_and_touches_lru() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("MAX_CACHE_ENTRIES = 200"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("var MAX_CACHE_CHARS = 8 * 1024 * 1024;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("var cacheChars = 0;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function cacheEntrySize(entry)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("return 256 + String(p.url || '').length"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("String(p.imageDataUrl || '').length"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("return 128;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function cacheDelete(url)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("cacheChars -= entry.chars || 0;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("entry.chars = cacheEntrySize(entry);"));
+            // Expired loaded/failed entries are pruned before eviction.
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("(existing.status === 'loaded' && now - existing.at > SUCCESS_TTL_MS)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("(existing.status === 'failed' && now > existing.until)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (expired) cacheDelete(key);"));
+            // Oldest entries are evicted until both entry and char budgets fit.
+            assert!(LINK_PREVIEW_SCRIPT.contains("previewCache.size >= MAX_CACHE_ENTRIES"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("cacheChars + entry.chars > MAX_CACHE_CHARS"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (first === undefined) break;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("cacheChars += entry.chars;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (previewCache.has(url)) cacheDelete(url);"));
+            // Valid hits are re-inserted as newest (LRU) without touching cacheChars.
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("previewCache.delete(url);\n            previewCache.set(url, entry);"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("previewCache.delete(first)"));
+        }
+
+        #[test]
+        fn settles_per_article_url_and_upgrades_timers() {
+            // Settle window is tracked per (article, URL), not per article.
+            assert!(LINK_PREVIEW_SCRIPT.contains("var articleSettled = new WeakMap();"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("settleMap[url] = now;"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("articleSeenAt"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function articleSettleMap(article)"));
+            // Earliest remaining wait is clamped to 50..1100 ms.
+            assert!(LINK_PREVIEW_SCRIPT.contains("function noteWait(ms)"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("Math.max(50, Math.min(1100, ms))"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("noteWait(SETTLE_MS + 50);"));
+            // An earlier scan request replaces a later pending timer.
+            assert!(LINK_PREVIEW_SCRIPT.contains("scanTimerAt"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (scanTimerAt <= due) return;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("clearTimeout(scanTimer);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains(": SCAN_DEBOUNCE_MS;"));
+        }
+
+        #[test]
+        fn caps_pending_preview_work_per_message() {
+            // Slots account for existing cards AND in-flight/queued fetches.
+            assert!(LINK_PREVIEW_SCRIPT.contains("var articlePending = new WeakMap();"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("MAX_PREVIEWS_PER_MESSAGE - cardCount - pendingSet.size"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (slots <= 0) return;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (pendingSet.has(url)) return;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("pendingSet.add(url);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("pendingSet.delete(url);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function articlePendingSet(article)"));
+        }
+
+        #[test]
+        fn reduces_observer_load_and_handles_invoke_failures() {
+            assert!(LINK_PREVIEW_SCRIPT.contains("var SCAN_DEBOUNCE_MS = 600;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("scheduleScan(SCAN_DEBOUNCE_MS);"));
+            // Avoid forced-layout innerText reads; textContent only.
+            assert!(!LINK_PREVIEW_SCRIPT.contains("innerText"));
+            // One-time diagnostic so a selector miss is visible in logs; wait
+            // for the first scan that actually sees articles (React mounts late).
+            assert!(LINK_PREVIEW_SCRIPT.contains("var initialScanLogged = false;"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("if (!initialScanLogged && articles.length > 0) {")
+            );
+            assert!(LINK_PREVIEW_SCRIPT.contains("initial scan articles=' + articles.length"));
+            // Synchronous invoke throws / non-promise returns are contained
+            // and cached as failures with a safe reason string.
+            assert!(LINK_PREVIEW_SCRIPT.contains("typeof raw.then !== 'function'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("reason=' + String(err).slice(0, 80)"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("raw = invoke('fetch_link_preview', { url: url });")
+            );
+            // Missing IPC must cache a failure too; otherwise the pending
+            // cleanup would reschedule scan(0) into a tight retry loop.
+            assert!(LINK_PREVIEW_SCRIPT.contains("reason=no-ipc"));
+        }
+
+        #[test]
+        fn script_is_wired_into_main_window_and_log_summary() {
+            let source = super::production_source();
+            assert!(!source.contains("fn script_is_wired_into_main_window_and_log_summary"));
+            assert!(source.contains(
+                "let link_preview_script = build_link_preview_script(settings.link_previews_enabled);"
+            ));
+            assert!(source.contains(".initialization_script(&link_preview_script);"));
+            assert!(source.contains("link_preview_script_label"));
+            assert!(source.contains("linkPreview(disabled)"));
+            assert!(source.contains("\"link_previews_enabled\" =>"));
+            assert!(source.contains("apply_link_previews_toggle(handle, checked)"));
+            assert!(source.contains("apply_link_previews_toggle(&h, checked)"));
+            assert!(source.contains("link_previews_c.set_checked(!checked)"));
+            assert!(source.contains("commands::get_link_previews_enabled"));
+            assert!(source.contains("fn build_link_preview_toggle_script(enabled: bool) -> String"));
+            assert!(source.contains("window.__mxSetLinkPreviewsEnabled({});"));
+        }
+
+        #[test]
+        fn link_preview_script_respects_privacy_toggle() {
+            let enabled = build_link_preview_script(true);
+            assert!(enabled.contains("window.__mxLinkPreviewsInitialEnabled = true;"));
+            assert!(enabled.ends_with(LINK_PREVIEW_SCRIPT));
+            let disabled = build_link_preview_script(false);
+            assert!(disabled.contains("window.__mxLinkPreviewsInitialEnabled = false;"));
+            assert!(disabled.ends_with(LINK_PREVIEW_SCRIPT));
+            assert_eq!(
+                build_link_preview_toggle_script(true),
+                "if (typeof window.__mxSetLinkPreviewsEnabled === 'function') { window.__mxSetLinkPreviewsEnabled(true); }"
+            );
+            assert_eq!(
+                build_link_preview_toggle_script(false),
+                "if (typeof window.__mxSetLinkPreviewsEnabled === 'function') { window.__mxSetLinkPreviewsEnabled(false); }"
+            );
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("var startupEnabled = window.__mxLinkPreviewsInitialEnabled !== false;"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("var previewsEnabled = false;"));
+            assert!(!LINK_PREVIEW_SCRIPT.contains("sessionStorage.getItem('__mx_link_previews'"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("invoke('get_link_previews_enabled')"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function syncPreviewSetting()"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("syncPreviewSetting();"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("function setLinkPreviewsEnabled(enabled)"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("window.__mxSetLinkPreviewsEnabled = setLinkPreviewsEnabled;"));
+            assert!(LINK_PREVIEW_SCRIPT
+                .contains("if (entry && entry.status === 'failed') cacheDelete(key);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("failureUntil.clear();"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("articleAttempted.delete(allArticles[a]);"));
+            assert!(LINK_PREVIEW_SCRIPT.contains("if (!previewsEnabled) return;"));
+            assert!(
+                LINK_PREVIEW_SCRIPT.contains("if (!previewsEnabled) return Promise.resolve(null);")
             );
         }
     }

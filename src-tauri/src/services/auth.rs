@@ -47,5 +47,12 @@ pub fn save_settings(app: &AppHandle, settings: &AppSettings) -> Result<(), Stri
     }
     let data = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("Failed to serialise settings: {e}"))?;
-    std::fs::write(&path, data).map_err(|e| format!("Failed to write settings file: {e}"))
+    // Write atomically so concurrent `fetch_link_preview` settings reads never
+    // observe a truncated/partial JSON file (which would fail closed).
+    let tmp_path = path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, data).map_err(|e| format!("Failed to write settings file: {e}"))?;
+    std::fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Failed to replace settings file: {e}")
+    })
 }
